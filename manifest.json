@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "fedoraman.browser-sessions",
   "name": "Browser Sessions",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "Fedora-Man",
   "license": "MIT",
   "description": "See every open browser window (Firefox, Chromium, Brave, Chrome, ...) with a live preview and tab counts, and save, autosave and restore browser sessions.",
