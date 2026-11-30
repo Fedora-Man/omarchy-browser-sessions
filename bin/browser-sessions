@@ -1,0 +1,723 @@
+#!/usr/bin/env python3
+"""Read open browser windows/tabs from disk, and save/restore session snapshots.
+
+Browsers expose no tab API to the desktop, so this reads the session files
+each browser writes for crash recovery:
+
+  Firefox             <profile>/sessionstore-backups/recovery.jsonlz4  (mozLz4 JSON)
+  Chromium family     <profile>/Sessions/Session_*                    (SNSS command log)
+
+Only profiles whose browser is running are read, so closed browsers do not
+show stale windows. Private/incognito windows are never written to these
+files, so they are never seen or saved.
+
+Commands (all print JSON on stdout):
+  live                         open windows and tabs per running browser
+  list                         saved sessions, newest first, with summaries
+  state                        {"live": ..., "sessions": ...} in one call
+  save [--name N] [--auto] [--keep K]
+  restore ID [--window I] [--browser KEY] [--dry-run]
+  delete ID
+  rename ID NAME
+
+Standard library only.
+"""
+
+import argparse
+import configparser
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from collections import Counter
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+
+HOME = os.path.expanduser("~")
+DATA_DIR = os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"),
+    "omarchy-browser-sessions",
+)
+SCHEMA_VERSION = 1
+
+CHROMIUM_BROWSERS = [
+    # key, display name, config dir, executables, Hyprland window classes
+    ("chromium", "Chromium", "~/.config/chromium", ["chromium"], ["chromium"]),
+    ("brave", "Brave", "~/.config/BraveSoftware/Brave-Browser", ["brave", "brave-browser"], ["brave-browser"]),
+    ("chrome", "Google Chrome", "~/.config/google-chrome", ["google-chrome-stable", "google-chrome"], ["google-chrome"]),
+    ("vivaldi", "Vivaldi", "~/.config/vivaldi", ["vivaldi-stable", "vivaldi"], ["vivaldi-stable"]),
+    ("edge", "Microsoft Edge", "~/.config/microsoft-edge", ["microsoft-edge-stable", "microsoft-edge"], ["microsoft-edge"]),
+]
+FIREFOX_BROWSERS = [
+    ("firefox", "Firefox", ["~/.config/mozilla/firefox", "~/.mozilla/firefox"], ["firefox"], ["firefox", "org.mozilla.firefox"]),
+    ("librewolf", "LibreWolf", ["~/.librewolf"], ["librewolf"], ["librewolf"]),
+    ("zen", "Zen", ["~/.zen"], ["zen-browser", "zen"], ["zen"]),
+]
+
+
+def browser_meta():
+    meta = {}
+    for key, name, _d, exes, classes in CHROMIUM_BROWSERS:
+        meta[key] = {"name": name, "family": "chromium", "exes": exes, "classes": classes}
+    for key, name, _d, exes, classes in FIREFOX_BROWSERS:
+        meta[key] = {"name": name, "family": "firefox", "exes": exes, "classes": classes}
+    return meta
+
+
+def find_exe(candidates):
+    for exe in candidates:
+        path = shutil.which(exe)
+        if path:
+            return path
+    return None
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def process_start_epoch(pid):
+    """Wall-clock start time of a process, from /proc."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        start_ticks = int(fields[19])
+        with open("/proc/stat") as f:
+            btime = next(int(l.split()[1]) for l in f if l.startswith("btime"))
+        return btime + start_ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, StopIteration, IndexError):
+        return None
+
+
+# --------------------------------------------------------------------------
+# Firefox: mozLz4 (LZ4 block with an 8-byte magic + 4-byte size header)
+# --------------------------------------------------------------------------
+
+def lz4_block_decompress(src, size_hint=0):
+    dst = bytearray()
+    i, n = 0, len(src)
+    while i < n:
+        token = src[i]
+        i += 1
+        lit = token >> 4
+        if lit == 15:
+            while True:
+                b = src[i]
+                i += 1
+                lit += b
+                if b != 255:
+                    break
+        dst += src[i:i + lit]
+        i += lit
+        if i >= n:
+            break
+        offset = src[i] | (src[i + 1] << 8)
+        i += 2
+        mlen = token & 15
+        if mlen == 15:
+            while True:
+                b = src[i]
+                i += 1
+                mlen += b
+                if b != 255:
+                    break
+        mlen += 4
+        start = len(dst) - offset
+        if start < 0 or offset == 0:
+            raise ValueError("corrupt lz4 block")
+        if offset >= mlen:
+            dst += dst[start:start + mlen]
+        else:
+            # Overlapping copy repeats the last `offset` bytes.
+            chunk = bytes(dst[start:])
+            reps, rem = divmod(mlen, offset)
+            dst += chunk * reps + chunk[:rem]
+    return bytes(dst)
+
+
+def read_mozlz4(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:8] != b"mozLz40\0":
+        raise ValueError("not a mozLz4 file")
+    size = struct.unpack("<I", data[8:12])[0]
+    return json.loads(lz4_block_decompress(data[12:], size))
+
+
+def firefox_profiles(roots):
+    profiles = []
+    seen = set()
+    for root in roots:
+        root = os.path.expanduser(root)
+        ini = os.path.join(root, "profiles.ini")
+        if not os.path.isfile(ini):
+            continue
+        cp = configparser.ConfigParser(interpolation=None)
+        try:
+            cp.read(ini)
+        except configparser.Error:
+            continue
+        for section in cp.sections():
+            if not section.startswith("Profile"):
+                continue
+            rel = cp.get(section, "IsRelative", fallback="1") == "1"
+            path = cp.get(section, "Path", fallback="")
+            if not path:
+                continue
+            full = os.path.realpath(os.path.join(root, path) if rel else path)
+            if full in seen:
+                continue
+            seen.add(full)
+            profiles.append({"path": full, "name": cp.get(section, "Name", fallback=os.path.basename(full))})
+    return profiles
+
+
+def firefox_running(profile_path):
+    lock = os.path.join(profile_path, "lock")
+    if not os.path.islink(lock):
+        return False
+    target = os.readlink(lock)  # "IP:+PID"
+    m = re.search(r"\+(\d+)$", target)
+    return bool(m) and pid_alive(m.group(1))
+
+
+def firefox_windows(session):
+    windows = []
+    for win in session.get("windows", []):
+        tabs = []
+        for tab in win.get("tabs", []):
+            entries = tab.get("entries") or []
+            idx = int(tab.get("index") or len(entries) or 1) - 1
+            entry = entries[idx] if 0 <= idx < len(entries) else (entries[-1] if entries else {})
+            url = entry.get("url") or tab.get("userTypedValue") or ""
+            if not url:
+                continue
+            tabs.append({
+                "url": url,
+                "title": entry.get("title") or url,
+                "pinned": bool(tab.get("pinned")),
+            })
+        if not tabs:
+            continue
+        selected = int(win.get("selected") or 1) - 1
+        selected = max(0, min(selected, len(tabs) - 1))
+        windows.append({"tabs": tabs, "selected": selected})
+    return windows
+
+
+def read_firefox(key, name, roots):
+    results = []
+    for prof in firefox_profiles(roots):
+        if not firefox_running(prof["path"]):
+            continue
+        path = os.path.join(prof["path"], "sessionstore-backups", "recovery.jsonlz4")
+        if not os.path.isfile(path):
+            continue
+        try:
+            windows = firefox_windows(read_mozlz4(path))
+        except (OSError, ValueError) as e:
+            results.append({"key": key, "error": f"{prof['name']}: {e}"})
+            continue
+        results.append({
+            "key": key, "name": name, "family": "firefox",
+            "profile": prof["path"], "profileLabel": prof["name"],
+            "updatedAt": os.path.getmtime(path), "windows": windows,
+        })
+    return results
+
+
+# --------------------------------------------------------------------------
+# Chromium: SNSS session command log
+# --------------------------------------------------------------------------
+
+CMD_SET_TAB_WINDOW = 0
+CMD_SET_TAB_INDEX_IN_WINDOW = 2
+CMD_PRUNED_FROM_BACK = 5
+CMD_UPDATE_TAB_NAVIGATION = 6
+CMD_SET_SELECTED_NAVIGATION_INDEX = 7
+CMD_SET_SELECTED_TAB_IN_INDEX = 8
+CMD_SET_WINDOW_TYPE = 9
+CMD_PRUNED_FROM_FRONT = 11
+CMD_SET_PINNED_STATE = 12
+CMD_TAB_CLOSED = 16
+CMD_WINDOW_CLOSED = 17
+CMD_PRUNED = 24
+WINDOW_TYPE_NORMAL = 0
+
+
+class Pickle:
+    """Reader for base::Pickle payloads (uint32 size header, 4-byte aligned)."""
+
+    def __init__(self, data):
+        self.data = data
+        self.pos = 4
+
+    def _align(self):
+        self.pos = (self.pos + 3) & ~3
+
+    def int32(self):
+        v = struct.unpack_from("<i", self.data, self.pos)[0]
+        self.pos += 4
+        return v
+
+    def string(self):
+        n = self.int32()
+        s = self.data[self.pos:self.pos + n]
+        self.pos += n
+        self._align()
+        return s.decode("utf-8", "replace")
+
+    def string16(self):
+        n = self.int32()
+        s = self.data[self.pos:self.pos + n * 2]
+        self.pos += n * 2
+        self._align()
+        return s.decode("utf-16-le", "replace")
+
+
+def parse_snss(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:4] != b"SNSS":
+        raise ValueError("not an SNSS file")
+    version = struct.unpack_from("<i", data, 4)[0]
+    if version not in (1, 3):
+        raise ValueError(f"unsupported SNSS version {version}")
+
+    tabs = {}       # tab_id -> {window, index, navs{idx:(url,title)}, nav, pinned}
+    windows = {}    # window_id -> {selected, type}
+
+    def tab(tid):
+        return tabs.setdefault(tid, {"window": None, "index": 0, "navs": {}, "nav": None, "pinned": False})
+
+    def window(wid):
+        return windows.setdefault(wid, {"selected": 0, "type": WINDOW_TYPE_NORMAL})
+
+    pos = 8
+    n = len(data)
+    while pos + 2 <= n:
+        size = struct.unpack_from("<H", data, pos)[0]
+        pos += 2
+        if size == 0 or pos + size > n:
+            break
+        cmd = data[pos]
+        payload = data[pos + 1:pos + size]
+        pos += size
+        try:
+            if cmd == CMD_SET_TAB_WINDOW:
+                wid, tid = struct.unpack_from("<ii", payload)
+                tab(tid)["window"] = wid
+                window(wid)
+            elif cmd == CMD_SET_TAB_INDEX_IN_WINDOW:
+                tid, idx = struct.unpack_from("<ii", payload)
+                tab(tid)["index"] = idx
+            elif cmd == CMD_UPDATE_TAB_NAVIGATION:
+                p = Pickle(payload)
+                tid, idx = p.int32(), p.int32()
+                url = p.string()
+                title = p.string16()
+                tab(tid)["navs"][idx] = (url, title)
+            elif cmd == CMD_SET_SELECTED_NAVIGATION_INDEX:
+                tid, idx = struct.unpack_from("<ii", payload)
+                tab(tid)["nav"] = idx
+            elif cmd == CMD_SET_SELECTED_TAB_IN_INDEX:
+                wid, idx = struct.unpack_from("<ii", payload)
+                window(wid)["selected"] = idx
+            elif cmd == CMD_SET_WINDOW_TYPE:
+                wid, wtype = struct.unpack_from("<ii", payload)
+                window(wid)["type"] = wtype
+            elif cmd == CMD_SET_PINNED_STATE:
+                tid = struct.unpack_from("<i", payload)[0]
+                tab(tid)["pinned"] = bool(payload[4]) if len(payload) > 4 else False
+            elif cmd == CMD_TAB_CLOSED:
+                tid = struct.unpack_from("<i", payload)[0]
+                tabs.pop(tid, None)
+            elif cmd == CMD_WINDOW_CLOSED:
+                wid = struct.unpack_from("<i", payload)[0]
+                windows.pop(wid, None)
+                for tid in [t for t, v in tabs.items() if v["window"] == wid]:
+                    tabs.pop(tid, None)
+            elif cmd == CMD_PRUNED_FROM_BACK:
+                tid, idx = struct.unpack_from("<ii", payload)
+                if tid in tabs:
+                    navs = tabs[tid]["navs"]
+                    for k in [k for k in navs if k >= idx]:
+                        del navs[k]
+            elif cmd == CMD_PRUNED_FROM_FRONT:
+                tid, count = struct.unpack_from("<ii", payload)
+                if tid in tabs:
+                    t = tabs[tid]
+                    t["navs"] = {k - count: v for k, v in t["navs"].items() if k >= count}
+                    if t["nav"] is not None:
+                        t["nav"] = max(0, t["nav"] - count)
+            elif cmd == CMD_PRUNED:
+                tid, idx, count = struct.unpack_from("<iii", payload)
+                if tid in tabs:
+                    t = tabs[tid]
+                    navs = {}
+                    for k, v in t["navs"].items():
+                        if k < idx:
+                            navs[k] = v
+                        elif k >= idx + count:
+                            navs[k - count] = v
+                    t["navs"] = navs
+                    if t["nav"] is not None and t["nav"] >= idx + count:
+                        t["nav"] -= count
+        except (struct.error, IndexError):
+            continue
+
+    result = []
+    for wid, w in windows.items():
+        if w["type"] != WINDOW_TYPE_NORMAL:
+            continue
+        wtabs = [t for t in tabs.values() if t["window"] == wid and t["navs"]]
+        wtabs.sort(key=lambda t: t["index"])
+        out = []
+        for t in wtabs:
+            nav = t["nav"] if t["nav"] in t["navs"] else max(t["navs"])
+            url, title = t["navs"][nav]
+            out.append({"url": url, "title": title or url, "pinned": t["pinned"]})
+        if not out:
+            continue
+        selected = max(0, min(w["selected"], len(out) - 1))
+        result.append({"tabs": out, "selected": selected})
+    return result
+
+
+def chromium_session_epoch(path):
+    """Session_<n>: n is microseconds since 1601-01-01 (Windows epoch)."""
+    m = re.search(r"Session_(\d+)$", path)
+    return int(m.group(1)) / 1e6 - 11644473600 if m else 0
+
+
+def read_chromium(key, name, config_dir):
+    config_dir = os.path.expanduser(config_dir)
+    lock = os.path.join(config_dir, "SingletonLock")
+    if not os.path.islink(lock):
+        return []
+    m = re.search(r"-(\d+)$", os.readlink(lock))  # "hostname-PID"
+    if not m or not pid_alive(m.group(1)):
+        return []
+    started = process_start_epoch(m.group(1)) or 0
+
+    try:
+        with open(os.path.join(config_dir, "Local State")) as f:
+            info = json.load(f).get("profile", {}).get("info_cache", {})
+    except (OSError, ValueError):
+        info = {}
+
+    results = []
+    for sessions_dir in glob.glob(os.path.join(config_dir, "*", "Sessions")):
+        profile_dir = os.path.basename(os.path.dirname(sessions_dir))
+        files = glob.glob(os.path.join(sessions_dir, "Session_*"))
+        if not files:
+            continue
+        latest = max(files, key=chromium_session_epoch)
+        # A profile that is not open in this browser run still has an old
+        # session file; only one created since the browser started is live.
+        if started and chromium_session_epoch(latest) < started - 120:
+            continue
+        try:
+            windows = parse_snss(latest)
+        except (OSError, ValueError) as e:
+            results.append({"key": key, "error": f"{profile_dir}: {e}"})
+            continue
+        results.append({
+            "key": key, "name": name, "family": "chromium",
+            "profile": profile_dir,
+            "profileLabel": info.get(profile_dir, {}).get("name") or profile_dir,
+            "updatedAt": os.path.getmtime(latest), "windows": windows,
+        })
+    return results
+
+
+# --------------------------------------------------------------------------
+# Live state
+# --------------------------------------------------------------------------
+
+def hypr_clients():
+    try:
+        out = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=3).stdout
+        return json.loads(out)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+
+
+def title_matches(window_title, tab_title):
+    if not tab_title:
+        return False
+    return window_title == tab_title or window_title.startswith(tab_title + " ") \
+        or window_title.startswith(tab_title + " -") or window_title.startswith(tab_title + " —")
+
+
+def annotate_workspaces(browsers):
+    """Attach Hyprland workspace + address to disk windows by title."""
+    meta = browser_meta()
+    clients = hypr_clients()
+    for b in browsers:
+        classes = set(meta.get(b.get("key"), {}).get("classes", []))
+        pool = [c for c in clients if c.get("class") in classes]
+        for w in b.get("windows", []):
+            active = w["tabs"][w["selected"]]["title"]
+            for c in pool:
+                if title_matches(c.get("title", ""), active):
+                    w["workspace"] = c.get("workspace", {}).get("name", "")
+                    w["address"] = c.get("address", "")
+                    pool.remove(c)
+                    break
+
+
+def live():
+    browsers, errors = [], []
+    for key, name, config_dir, _e, _c in CHROMIUM_BROWSERS:
+        for r in read_chromium(key, name, config_dir):
+            (errors if "error" in r else browsers).append(r)
+    for key, name, roots, _e, _c in FIREFOX_BROWSERS:
+        for r in read_firefox(key, name, roots):
+            (errors if "error" in r else browsers).append(r)
+    for b in browsers:
+        for w in b["windows"]:
+            w["tabCount"] = len(w["tabs"])
+            w["title"] = w["tabs"][w["selected"]]["title"]
+        b["tabCount"] = sum(w["tabCount"] for w in b["windows"])
+    annotate_workspaces(browsers)
+    return {"browsers": browsers, "errors": errors, "checkedAt": time.time()}
+
+
+# --------------------------------------------------------------------------
+# Saved sessions
+# --------------------------------------------------------------------------
+
+def session_path(sid):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", sid or ""):
+        raise SystemExit(f"invalid session id: {sid!r}")
+    return os.path.join(DATA_DIR, sid + ".json")
+
+
+def load_session(sid):
+    with open(session_path(sid)) as f:
+        return json.load(f)
+
+
+def write_session(doc):
+    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+    os.chmod(DATA_DIR, 0o700)
+    path = session_path(doc["id"])
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(doc, f, indent=1)
+    os.replace(tmp, path)
+
+
+def fingerprint(doc):
+    urls = [(b["key"], b.get("profile", ""), t["url"])
+            for b in doc["browsers"] for w in b["windows"] for t in w["tabs"]]
+    return hashlib.sha256(json.dumps(urls).encode()).hexdigest()
+
+
+def domain(url):
+    try:
+        host = urlparse(url).hostname or ""
+    except ValueError:
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def summarize(doc, path):
+    windows = [(b, w) for b in doc.get("browsers", []) for w in b.get("windows", [])]
+    tabs = [t for _b, w in windows for t in w["tabs"]]
+    domains = Counter(d for d in (domain(t["url"]) for t in tabs) if d)
+    return {
+        "id": doc["id"],
+        "name": doc.get("name") or doc["id"],
+        "savedAt": doc.get("savedAt", ""),
+        "auto": bool(doc.get("auto")),
+        "browsers": sorted({b.get("name", b["key"]) for b in doc.get("browsers", [])}),
+        "windowCount": len(windows),
+        "tabCount": len(tabs),
+        "pinnedCount": sum(1 for t in tabs if t.get("pinned")),
+        "topDomains": [d for d, _n in domains.most_common(4)],
+        "sizeBytes": os.path.getsize(path),
+        "windows": [{
+            "index": i,
+            "browser": b.get("name", b["key"]),
+            "browserKey": b["key"],
+            "title": w["tabs"][w.get("selected", 0)]["title"] if w["tabs"] else "",
+            "tabCount": len(w["tabs"]),
+            "workspace": w.get("workspace", ""),
+        } for i, (b, w) in enumerate(windows)],
+    }
+
+
+def list_sessions():
+    out = []
+    for path in glob.glob(os.path.join(DATA_DIR, "*.json")):
+        try:
+            with open(path) as f:
+                out.append(summarize(json.load(f), path))
+        except (OSError, ValueError, KeyError):
+            continue
+    out.sort(key=lambda s: s["savedAt"], reverse=True)
+    return out
+
+
+def save(name=None, auto=False, keep=10):
+    state = live()
+    browsers = []
+    for b in state["browsers"]:
+        browsers.append({
+            "key": b["key"], "name": b["name"], "family": b["family"],
+            "profile": b["profile"], "profileLabel": b["profileLabel"],
+            "windows": [{"tabs": w["tabs"], "selected": w["selected"],
+                         "workspace": w.get("workspace", "")} for w in b["windows"]],
+        })
+    if not any(b["windows"] for b in browsers):
+        return {"saved": False, "reason": "No open browser windows to save"}
+
+    now = datetime.now(timezone.utc).astimezone()
+    doc = {
+        "version": SCHEMA_VERSION,
+        "id": now.strftime("%Y%m%d-%H%M%S") + ("-auto" if auto else ""),
+        "name": name or (("Autosave " if auto else "") + now.strftime("%a %d %b %H:%M")),
+        "savedAt": now.isoformat(timespec="seconds"),
+        "auto": auto,
+        "browsers": browsers,
+    }
+    doc["fingerprint"] = fingerprint(doc)
+
+    if auto:
+        sessions = list_sessions()
+        # Skip an autosave identical to the newest snapshot.
+        if sessions:
+            try:
+                if load_session(sessions[0]["id"]).get("fingerprint") == doc["fingerprint"]:
+                    return {"saved": False, "reason": "Unchanged since last save"}
+            except (OSError, ValueError):
+                pass
+    write_session(doc)
+    if auto:
+        autos = [s for s in list_sessions() if s["auto"]]
+        for s in autos[max(1, keep):]:
+            try:
+                os.remove(session_path(s["id"]))
+            except OSError:
+                pass
+    return {"saved": True, "id": doc["id"], "name": doc["name"]}
+
+
+def openable(url, family):
+    scheme = urlparse(url).scheme.lower()
+    if scheme in ("http", "https", "file", "ftp"):
+        return True
+    if family == "chromium" and scheme in ("chrome", "brave", "edge", "vivaldi"):
+        return not url.startswith(("chrome://newtab", "brave://newtab"))
+    return False
+
+
+def restore(sid, window_index=None, browser_override=None, dry_run=False):
+    doc = load_session(sid)
+    meta = browser_meta()
+    windows = [(b, w) for b in doc["browsers"] for w in b["windows"]]
+    if window_index is not None:
+        if not 0 <= window_index < len(windows):
+            raise SystemExit(f"window {window_index} not in session")
+        windows = [windows[window_index]]
+
+    opened, skipped, errors, commands = 0, 0, [], []
+    for b, w in windows:
+        key = browser_override or b["key"]
+        info = meta.get(key)
+        exe = find_exe(info["exes"]) if info else None
+        if not exe:
+            errors.append(f"{info['name'] if info else key} is not installed")
+            continue
+        family = info["family"]
+        urls = [t["url"] for t in w["tabs"] if openable(t["url"], family)]
+        skipped += len(w["tabs"]) - len(urls)
+        if not urls:
+            continue
+        if family == "chromium":
+            cmd = [exe]
+            # The profile directory only means something in the same browser.
+            if key == b["key"] and b.get("profile"):
+                cmd.append(f"--profile-directory={b['profile']}")
+            cmd += ["--new-window"] + urls
+        else:
+            cmd = [exe]
+            if key == b["key"] and b.get("profile") and os.path.isdir(b["profile"]):
+                cmd += ["--profile", b["profile"]]
+            cmd += ["--new-window", urls[0]]
+            for u in urls[1:]:
+                cmd += ["--new-tab", u]
+        opened += 1
+        if dry_run:
+            commands.append(cmd)
+            continue
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(0.6)  # keep windows opening in order
+    out = {"windowsOpened": opened, "tabsSkipped": skipped, "errors": errors}
+    if dry_run:
+        out["commands"] = commands
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="browser-sessions")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("live")
+    sub.add_parser("list")
+    sub.add_parser("state")
+    p = sub.add_parser("save")
+    p.add_argument("--name")
+    p.add_argument("--auto", action="store_true")
+    p.add_argument("--keep", type=int, default=10)
+    p = sub.add_parser("restore")
+    p.add_argument("id")
+    p.add_argument("--window", type=int)
+    p.add_argument("--browser")
+    p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("delete")
+    p.add_argument("id")
+    p = sub.add_parser("rename")
+    p.add_argument("id")
+    p.add_argument("name")
+    a = ap.parse_args()
+
+    if a.cmd == "live":
+        out = live()
+    elif a.cmd == "list":
+        out = list_sessions()
+    elif a.cmd == "state":
+        out = {"live": live(), "sessions": list_sessions()}
+    elif a.cmd == "save":
+        out = save(a.name, a.auto, a.keep)
+    elif a.cmd == "restore":
+        out = restore(a.id, a.window, a.browser, a.dry_run)
+    elif a.cmd == "delete":
+        os.remove(session_path(a.id))
+        out = {"deleted": a.id}
+    elif a.cmd == "rename":
+        doc = load_session(a.id)
+        doc["name"] = a.name.strip()[:120] or doc["name"]
+        write_session(doc)
+        out = {"renamed": a.id, "name": doc["name"]}
+    json.dump(out, sys.stdout)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()
