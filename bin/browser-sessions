@@ -6,6 +6,9 @@ each browser writes for crash recovery:
 
   Firefox             <profile>/sessionstore-backups/recovery.jsonlz4  (mozLz4 JSON)
   Chromium family     <profile>/Sessions/Session_*                    (SNSS command log)
+                      <profile>/Sessions/Apps_*   web-app (--app) windows, same format
+
+Web-app windows are saved too and restored as web apps (--app=URL).
 
 Only profiles whose browser is running are read, so closed browsers do not
 show stale windows. Private/incognito windows are never written to these
@@ -19,6 +22,8 @@ Commands (all print JSON on stdout):
   restore ID [--window I] [--browser KEY] [--dry-run]
   delete ID
   rename ID NAME
+  thumbs-gc [ADDRESS ...]      delete window pictures not in the list
+  goto-tab ADDRESS URL [TITLE] focus a window and switch to one of its tabs
 
 Standard library only.
 """
@@ -44,6 +49,7 @@ DATA_DIR = os.path.join(
     os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"),
     "omarchy-browser-sessions",
 )
+THUMBS_DIR = os.path.join(DATA_DIR, "thumbs")
 SCHEMA_VERSION = 1
 
 CHROMIUM_BROWSERS = [
@@ -253,8 +259,10 @@ CMD_PRUNED_FROM_FRONT = 11
 CMD_SET_PINNED_STATE = 12
 CMD_TAB_CLOSED = 16
 CMD_WINDOW_CLOSED = 17
+CMD_SET_WINDOW_APP_NAME = 15
 CMD_PRUNED = 24
 WINDOW_TYPE_NORMAL = 0
+WINDOW_TYPE_APP = 2
 
 
 class Pickle:
@@ -287,7 +295,8 @@ class Pickle:
         return s.decode("utf-16-le", "replace")
 
 
-def parse_snss(path):
+def parse_snss(path, apps=False):
+    """Windows from an SNSS file: normal windows, or app windows if apps=True."""
     with open(path, "rb") as f:
         data = f.read()
     if data[:4] != b"SNSS":
@@ -303,7 +312,7 @@ def parse_snss(path):
         return tabs.setdefault(tid, {"window": None, "index": 0, "navs": {}, "nav": None, "pinned": False})
 
     def window(wid):
-        return windows.setdefault(wid, {"selected": 0, "type": WINDOW_TYPE_NORMAL})
+        return windows.setdefault(wid, {"selected": 0, "type": WINDOW_TYPE_NORMAL, "appName": ""})
 
     pos = 8
     n = len(data)
@@ -338,6 +347,10 @@ def parse_snss(path):
             elif cmd == CMD_SET_WINDOW_TYPE:
                 wid, wtype = struct.unpack_from("<ii", payload)
                 window(wid)["type"] = wtype
+            elif cmd == CMD_SET_WINDOW_APP_NAME:
+                p = Pickle(payload)
+                wid = p.int32()
+                window(wid)["appName"] = p.string()
             elif cmd == CMD_SET_PINNED_STATE:
                 tid = struct.unpack_from("<i", payload)[0]
                 tab(tid)["pinned"] = bool(payload[4]) if len(payload) > 4 else False
@@ -380,7 +393,7 @@ def parse_snss(path):
 
     result = []
     for wid, w in windows.items():
-        if w["type"] != WINDOW_TYPE_NORMAL:
+        if w["type"] != (WINDOW_TYPE_APP if apps else WINDOW_TYPE_NORMAL):
             continue
         wtabs = [t for t in tabs.values() if t["window"] == wid and t["navs"]]
         wtabs.sort(key=lambda t: t["index"])
@@ -392,13 +405,17 @@ def parse_snss(path):
         if not out:
             continue
         selected = max(0, min(w["selected"], len(out) - 1))
-        result.append({"tabs": out, "selected": selected})
+        win = {"tabs": out, "selected": selected}
+        if apps:
+            win["webApp"] = True
+            win["appName"] = w["appName"]
+        result.append(win)
     return result
 
 
 def chromium_session_epoch(path):
-    """Session_<n>: n is microseconds since 1601-01-01 (Windows epoch)."""
-    m = re.search(r"Session_(\d+)$", path)
+    """Session_<n> / Apps_<n>: n is microseconds since 1601-01-01 (Windows epoch)."""
+    m = re.search(r"(?:Session|Apps)_(\d+)$", path)
     return int(m.group(1)) / 1e6 - 11644473600 if m else 0
 
 
@@ -418,27 +435,37 @@ def read_chromium(key, name, config_dir):
     except (OSError, ValueError):
         info = {}
 
-    results = []
-    for sessions_dir in glob.glob(os.path.join(config_dir, "*", "Sessions")):
-        profile_dir = os.path.basename(os.path.dirname(sessions_dir))
-        files = glob.glob(os.path.join(sessions_dir, "Session_*"))
+    def latest_live(sessions_dir, prefix):
+        files = glob.glob(os.path.join(sessions_dir, prefix + "_*"))
         if not files:
-            continue
+            return None
         latest = max(files, key=chromium_session_epoch)
         # A profile that is not open in this browser run still has an old
         # session file; only one created since the browser started is live.
         if started and chromium_session_epoch(latest) < started - 120:
-            continue
-        try:
-            windows = parse_snss(latest)
-        except (OSError, ValueError) as e:
-            results.append({"key": key, "error": f"{profile_dir}: {e}"})
+            return None
+        return latest
+
+    results = []
+    for sessions_dir in glob.glob(os.path.join(config_dir, "*", "Sessions")):
+        profile_dir = os.path.basename(os.path.dirname(sessions_dir))
+        windows, updated = [], 0
+        for prefix, apps in (("Session", False), ("Apps", True)):
+            path = latest_live(sessions_dir, prefix)
+            if not path:
+                continue
+            try:
+                windows += parse_snss(path, apps=apps)
+                updated = max(updated, os.path.getmtime(path))
+            except (OSError, ValueError) as e:
+                results.append({"key": key, "error": f"{profile_dir} {prefix}: {e}"})
+        if not windows:
             continue
         results.append({
             "key": key, "name": name, "family": "chromium",
             "profile": profile_dir,
             "profileLabel": info.get(profile_dir, {}).get("name") or profile_dir,
-            "updatedAt": os.path.getmtime(latest), "windows": windows,
+            "updatedAt": updated, "windows": windows,
         })
     return results
 
@@ -462,14 +489,31 @@ def title_matches(window_title, tab_title):
         or window_title.startswith(tab_title + " -") or window_title.startswith(tab_title + " —")
 
 
+def web_app_class_suffix(app_name, profile):
+    """Chromium names an --app window's class <prefix>-<app name, / as _>-<profile>,
+    e.g. app "teams.microsoft.com_/" in Default -> "chrome-teams.microsoft.com__-Default"."""
+    return "-" + app_name.replace("/", "_") + "-" + profile.replace(" ", "_")
+
+
 def annotate_workspaces(browsers):
-    """Attach Hyprland workspace + address to disk windows by title."""
+    """Attach Hyprland workspace + address to disk windows (by title, or by
+    class for web apps)."""
     meta = browser_meta()
     clients = hypr_clients()
     for b in browsers:
         classes = set(meta.get(b.get("key"), {}).get("classes", []))
         pool = [c for c in clients if c.get("class") in classes]
+        apps_pool = [c for c in clients if re.match(r"^[a-z]+-.+-(Default|Profile_\d+)$", c.get("class", ""))]
         for w in b.get("windows", []):
+            if w.get("webApp"):
+                suffix = web_app_class_suffix(w.get("appName", ""), b.get("profile", ""))
+                for c in apps_pool:
+                    if w.get("appName") and c.get("class", "").endswith(suffix):
+                        w["workspace"] = c.get("workspace", {}).get("name", "")
+                        w["address"] = c.get("address", "")
+                        apps_pool.remove(c)
+                        break
+                continue
             active = w["tabs"][w["selected"]]["title"]
             for c in pool:
                 if title_matches(c.get("title", ""), active):
@@ -477,6 +521,13 @@ def annotate_workspaces(browsers):
                     w["address"] = c.get("address", "")
                     pool.remove(c)
                     break
+        # The session file can lag the window title (a page that just loaded is
+        # still recorded under its URL). If exactly one window of this browser
+        # is unmatched on each side, they are the same window.
+        unmatched = [w for w in b.get("windows", []) if not w.get("webApp") and not w.get("address")]
+        if len(unmatched) == 1 and len(pool) == 1:
+            unmatched[0]["workspace"] = pool[0].get("workspace", {}).get("name", "")
+            unmatched[0]["address"] = pool[0].get("address", "")
 
 
 def live():
@@ -491,7 +542,8 @@ def live():
         for w in b["windows"]:
             w["tabCount"] = len(w["tabs"])
             w["title"] = w["tabs"][w["selected"]]["title"]
-        b["tabCount"] = sum(w["tabCount"] for w in b["windows"])
+        # Web apps are windows, not tabs.
+        b["tabCount"] = sum(w["tabCount"] for w in b["windows"] if not w.get("webApp"))
     annotate_workspaces(browsers)
     return {"browsers": browsers, "errors": errors, "checkedAt": time.time()}
 
@@ -500,8 +552,11 @@ def live():
 # Saved sessions
 # --------------------------------------------------------------------------
 
+SESSION_ID_RE = r"\d{8}-\d{6}(?:-auto)?"
+
+
 def session_path(sid):
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", sid or ""):
+    if not re.fullmatch(SESSION_ID_RE, sid or ""):
         raise SystemExit(f"invalid session id: {sid!r}")
     return os.path.join(DATA_DIR, sid + ".json")
 
@@ -538,7 +593,8 @@ def domain(url):
 
 def summarize(doc, path):
     windows = [(b, w) for b in doc.get("browsers", []) for w in b.get("windows", [])]
-    tabs = [t for _b, w in windows for t in w["tabs"]]
+    tabs = [t for _b, w in windows if not w.get("webApp") for t in w["tabs"]]
+    web_apps = [w for _b, w in windows if w.get("webApp")]
     domains = Counter(d for d in (domain(t["url"]) for t in tabs) if d)
     return {
         "id": doc["id"],
@@ -546,7 +602,8 @@ def summarize(doc, path):
         "savedAt": doc.get("savedAt", ""),
         "auto": bool(doc.get("auto")),
         "browsers": sorted({b.get("name", b["key"]) for b in doc.get("browsers", [])}),
-        "windowCount": len(windows),
+        "windowCount": len(windows) - len(web_apps),
+        "webAppCount": len(web_apps),
         "tabCount": len(tabs),
         "pinnedCount": sum(1 for t in tabs if t.get("pinned")),
         "topDomains": [d for d, _n in domains.most_common(4)],
@@ -558,6 +615,8 @@ def summarize(doc, path):
             "title": w["tabs"][w.get("selected", 0)]["title"] if w["tabs"] else "",
             "tabCount": len(w["tabs"]),
             "workspace": w.get("workspace", ""),
+            "address": w.get("address", ""),
+            "webApp": bool(w.get("webApp")),
         } for i, (b, w) in enumerate(windows)],
     }
 
@@ -565,10 +624,15 @@ def summarize(doc, path):
 def list_sessions():
     out = []
     for path in glob.glob(os.path.join(DATA_DIR, "*.json")):
+        # Other plugin files (closed.json) live here too.
+        if not re.fullmatch(SESSION_ID_RE, os.path.basename(path)[:-5]):
+            continue
         try:
             with open(path) as f:
-                out.append(summarize(json.load(f), path))
-        except (OSError, ValueError, KeyError):
+                doc = json.load(f)
+            if isinstance(doc, dict):
+                out.append(summarize(doc, path))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
             continue
     out.sort(key=lambda s: s["savedAt"], reverse=True)
     return out
@@ -581,8 +645,11 @@ def save(name=None, auto=False, keep=10):
         browsers.append({
             "key": b["key"], "name": b["name"], "family": b["family"],
             "profile": b["profile"], "profileLabel": b["profileLabel"],
-            "windows": [{"tabs": w["tabs"], "selected": w["selected"],
-                         "workspace": w.get("workspace", "")} for w in b["windows"]],
+            "windows": [dict({"tabs": w["tabs"], "selected": w["selected"],
+                              "workspace": w.get("workspace", ""),
+                              "address": w.get("address", "")},
+                             **({"webApp": True, "appName": w.get("appName", "")} if w.get("webApp") else {}))
+                        for w in b["windows"]],
         })
     if not any(b["windows"] for b in browsers):
         return {"saved": False, "reason": "No open browser windows to save"}
@@ -618,6 +685,96 @@ def save(name=None, auto=False, keep=10):
     return {"saved": True, "id": doc["id"], "name": doc["name"]}
 
 
+def thumbs_gc(keep):
+    """Remove window pictures (thumbs/<address>.png) not listed in keep."""
+    os.makedirs(THUMBS_DIR, mode=0o700, exist_ok=True)
+    keep = {a.lower().removeprefix("0x") for a in keep}
+    removed = 0
+    for path in glob.glob(os.path.join(THUMBS_DIR, "*.png")):
+        if os.path.basename(path)[:-4].lower() not in keep:
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                pass
+    return {"removed": removed}
+
+
+def hypr_active():
+    try:
+        out = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=2).stdout
+        return json.loads(out or "{}")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def norm_addr(a):
+    return str(a or "").lower().removeprefix("0x")
+
+
+def wtype(*args):
+    subprocess.run(["wtype", *args], timeout=20, check=False)
+
+
+def goto_tab(address, url, title=""):
+    """Focus a browser window and switch to the tab showing url.
+
+    Browsers offer no API for this, so it is done with the browser's own
+    keyboard shortcuts: jump to the first (or last) tab, then step with
+    Ctrl+PageDown (or Ctrl+PageUp) from whichever end is closer. The tab's
+    position is re-read from the session file now, so it is as fresh as the
+    browser's last write. The result is checked against the window title.
+    """
+    state = live()
+    target = None
+    for b in state["browsers"]:
+        for w in b["windows"]:
+            if norm_addr(w.get("address")) == norm_addr(address):
+                target = (b, w)
+    addr = "0x" + norm_addr(address)
+    subprocess.run(["hyprctl", "dispatch", f'hl.dsp.focus({{window = hl.get_window("address:{addr}")}})'],
+                   capture_output=True, timeout=3)
+    deadline = time.time() + 1.5
+    while time.time() < deadline and norm_addr(hypr_active().get("address")) != norm_addr(address):
+        time.sleep(0.05)
+    if norm_addr(hypr_active().get("address")) != norm_addr(address):
+        return {"ok": False, "reason": "Could not focus the window"}
+    if not target:
+        return {"ok": False, "reason": "Window focused, but its tabs are not known yet"}
+
+    b, w = target
+    tabs = w["tabs"]
+    if w.get("webApp") or len(tabs) <= 1:
+        return {"ok": True, "index": 0}
+    index = next((i for i, t in enumerate(tabs) if t["url"] == url and (not title or t["title"] == title)), None)
+    if index is None:
+        index = next((i for i, t in enumerate(tabs) if t["url"] == url), None)
+    if index is None and title:
+        index = next((i for i, t in enumerate(tabs) if t["title"] == title), None)
+    if index is None:
+        return {"ok": False, "reason": "That tab is no longer open"}
+
+    n = len(tabs)
+    jump = "alt" if b["family"] == "firefox" else "ctrl"   # Firefox on Linux: Alt+1..9
+    time.sleep(0.12)
+    if index <= (n - 1) - index:
+        steps, first, step_key = index, "1", "Page_Down"
+    else:
+        steps, first, step_key = (n - 1) - index, "9", "Page_Up"
+    wtype("-M", jump, "-k", first, "-m", jump)
+    if steps:
+        time.sleep(0.05)
+        wtype("-d", "4", "-M", "ctrl", *sum((["-k", step_key] for _ in range(steps)), []), "-m", "ctrl")
+
+    # Check: the window title should now start with the tab title.
+    time.sleep(0.35)
+    want = tabs[index]["title"]
+    got = hypr_active().get("title", "")
+    ok = not want or want == tabs[index]["url"] or title_matches(got, want) or got.startswith(want)
+    return {"ok": ok, "index": index, "tabs": n,
+            **({} if ok else {"reason": "Switched tabs, but the window shows a different page; the browser may not have saved recent tab changes yet"})}
+
+
 def openable(url, family):
     scheme = urlparse(url).scheme.lower()
     if scheme in ("http", "https", "file", "ftp"):
@@ -625,6 +782,18 @@ def openable(url, family):
     if family == "chromium" and scheme in ("chrome", "brave", "edge", "vivaldi"):
         return not url.startswith(("chrome://newtab", "brave://newtab"))
     return False
+
+
+def web_app_launch_url(app_name, current_url):
+    """The URL a web app was launched with, so it reopens as the same app
+    (same window class, so Omarchy launchers and keybindings still match).
+    Chromium's app name is "<host>_<path>", e.g. "teams.microsoft.com_/".
+    Falls back to the page the app was on."""
+    host, sep, path = app_name.partition("_")
+    if not sep or not host or not path.startswith("/"):
+        return current_url
+    scheme = urlparse(current_url).scheme if urlparse(current_url).hostname == host else ""
+    return f"{scheme or 'https'}://{host}{path}"
 
 
 def restore(sid, window_index=None, browser_override=None, dry_run=False):
@@ -649,7 +818,21 @@ def restore(sid, window_index=None, browser_override=None, dry_run=False):
         skipped += len(w["tabs"]) - len(urls)
         if not urls:
             continue
-        if family == "chromium":
+        if w.get("webApp"):
+            # A web app reopens as an app window on its current page, in a
+            # Chromium-family browser (Firefox has no --app mode).
+            if family != "chromium":
+                info = meta[b["key"]] if b["key"] in meta else meta["chromium"]
+                exe = find_exe(info["exes"])
+                key = b["key"]
+                if not exe:
+                    errors.append("web apps need a Chromium-based browser")
+                    continue
+            cmd = [exe]
+            if key == b["key"] and b.get("profile"):
+                cmd.append(f"--profile-directory={b['profile']}")
+            cmd.append(f"--app={web_app_launch_url(w.get('appName', ''), urls[0])}")
+        elif family == "chromium":
             cmd = [exe]
             # The profile directory only means something in the same browser.
             if key == b["key"] and b.get("profile"):
@@ -676,6 +859,8 @@ def restore(sid, window_index=None, browser_override=None, dry_run=False):
 
 
 def main():
+    os.makedirs(THUMBS_DIR, mode=0o700, exist_ok=True)
+    os.chmod(DATA_DIR, 0o700)
     ap = argparse.ArgumentParser(prog="browser-sessions")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("live")
@@ -695,6 +880,12 @@ def main():
     p = sub.add_parser("rename")
     p.add_argument("id")
     p.add_argument("name")
+    p = sub.add_parser("thumbs-gc")
+    p.add_argument("keep", nargs="*")
+    p = sub.add_parser("goto-tab")
+    p.add_argument("address")
+    p.add_argument("url")
+    p.add_argument("title", nargs="?", default="")
     a = ap.parse_args()
 
     if a.cmd == "live":
@@ -710,6 +901,10 @@ def main():
     elif a.cmd == "delete":
         os.remove(session_path(a.id))
         out = {"deleted": a.id}
+    elif a.cmd == "goto-tab":
+        out = goto_tab(a.address, a.url, a.title)
+    elif a.cmd == "thumbs-gc":
+        out = thumbs_gc(a.keep)
     elif a.cmd == "rename":
         doc = load_session(a.id)
         doc["name"] = a.name.strip()[:120] or doc["name"]

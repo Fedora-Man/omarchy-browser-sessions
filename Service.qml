@@ -103,6 +103,138 @@ Item {
     return null
   }
 
+  // ----- closed windows -----
+  // A browser window that closes stays in the view, grayed, as long as a saved
+  // session holds it: [{address, key, browserName, glyph, webApp, site, title,
+  // closedAt, sessionId, sessionName, savedAt, windowIndex, tabCount}].
+  // Persisted in closed.json so it survives shell restarts.
+  readonly property string dataDir: (Quickshell.env("XDG_DATA_HOME") || (Quickshell.env("HOME") + "/.local/share")) + "/omarchy-browser-sessions"
+  readonly property int closedLimit: 24
+  property var closedWindows: []
+  property bool _closedLoaded: false
+  property var _prevOpen: ({})
+  // Bumped whenever a window picture is written, so Image sources reload.
+  property int thumbVersion: 0
+
+  function thumbPath(address) {
+    return dataDir + "/thumbs/" + Model.normAddress(address) + ".png"
+  }
+
+  function noteThumbSaved() { thumbVersion++ }
+
+  // The newest saved session holding this window: by Hyprland address, or
+  // by browser + title for sessions saved before addresses were recorded.
+  function findSnapshot(win) {
+    var addr = Model.normAddress(win.address)
+    for (var pass = 0; pass < 2; pass++) {
+      for (var i = 0; i < sessions.length; i++) {
+        var ws = sessions[i].windows || []
+        for (var j = 0; j < ws.length; j++) {
+          var w = ws[j]
+          var hit = pass === 0
+              ? (w.address && Model.normAddress(w.address) === addr)
+              : (!w.address && !!w.webApp === !!win.webApp
+                 && (win.webApp || w.browserKey === win.key)
+                 && w.title !== "" && String(win.title).indexOf(w.title) === 0)
+          if (hit) return { session: sessions[i], window: w }
+        }
+      }
+    }
+    return null
+  }
+
+  function trackClosures() {
+    var now = ({})
+    for (var i = 0; i < windows.length; i++) now[Model.normAddress(windows[i].address)] = windows[i]
+    var gone = []
+    for (var a in _prevOpen) if (!now[a]) gone.push(_prevOpen[a])
+    // Snapshot plain data: the toplevel object dies with the window.
+    var next = ({})
+    for (var b in now) {
+      var w = now[b]
+      next[b] = { address: w.address, key: w.key, browserName: w.browserName, glyph: w.glyph,
+                  webApp: w.webApp, site: w.site, title: w.title, workspace: w.workspace }
+    }
+    _prevOpen = next
+    if (gone.length === 0) return
+
+    var list = closedWindows.slice()
+    var added = false
+    for (var g = 0; g < gone.length; g++) {
+      var snap = findSnapshot(gone[g])
+      if (!snap) continue
+      var addr = Model.normAddress(gone[g].address)
+      list = list.filter(function(c) { return Model.normAddress(c.address) !== addr })
+      list.unshift({
+        address: gone[g].address, key: gone[g].key, browserName: gone[g].browserName,
+        glyph: gone[g].glyph, webApp: gone[g].webApp, site: gone[g].site,
+        title: gone[g].title || snap.window.title, workspace: gone[g].workspace,
+        closedAt: new Date().toISOString(),
+        sessionId: snap.session.id, sessionName: snap.session.name, savedAt: snap.session.savedAt,
+        windowIndex: snap.window.index, tabCount: snap.window.tabCount
+      })
+      added = true
+    }
+    if (added) setClosed(list.slice(0, closedLimit))
+  }
+
+  onWindowsChanged: trackClosures()
+
+  // Drop closed windows whose session was deleted.
+  onSessionsChanged: {
+    if (!loaded) return
+    var list = closedWindows.filter(function(c) { return sessionById(c.sessionId) !== null })
+    if (list.length !== closedWindows.length) setClosed(list)
+  }
+
+  function setClosed(list) {
+    closedWindows = list
+    if (_closedLoaded) closedFile.setText(JSON.stringify(list, null, 1) + "\n")
+    gcThumbs()
+  }
+
+  function dismissClosed(address) {
+    var addr = Model.normAddress(address)
+    setClosed(closedWindows.filter(function(c) { return Model.normAddress(c.address) !== addr }))
+  }
+
+  function clearClosed() { setClosed([]) }
+
+  function restoreClosed(address) {
+    var addr = Model.normAddress(address)
+    for (var i = 0; i < closedWindows.length; i++) {
+      var c = closedWindows[i]
+      if (Model.normAddress(c.address) !== addr) continue
+      restoreSession(c.sessionId, c.windowIndex)
+      dismissClosed(address)
+      return
+    }
+  }
+
+  // Keep pictures only for open and closed-but-shown windows.
+  function gcThumbs() {
+    if (!loaded) return
+    var keep = []
+    for (var i = 0; i < windows.length; i++) keep.push(Model.normAddress(windows[i].address))
+    for (var j = 0; j < closedWindows.length; j++) keep.push(Model.normAddress(closedWindows[j].address))
+    Quickshell.execDetached(["python3", helper, "thumbs-gc"].concat(keep))
+  }
+
+  FileView {
+    id: closedFile
+    path: root.dataDir + "/closed.json"
+    atomicWrites: true
+    printErrors: false
+    onLoaded: {
+      try {
+        var list = JSON.parse(text())
+        if (Array.isArray(list)) root.closedWindows = list.slice(0, root.closedLimit)
+      } catch (e) {}
+      root._closedLoaded = true
+    }
+    onLoadFailed: root._closedLoaded = true
+  }
+
   // ----- settings helpers -----
   function setting(name, fallback) {
     var v = settings ? settings[name] : undefined
@@ -147,6 +279,12 @@ Item {
   }
 
   function deleteSession(id) { runAction("delete", ["delete", String(id)]) }
+
+  // Focus a window and switch to one of its tabs (see goto-tab in the helper).
+  function gotoTab(address, url, title) {
+    if (!address) return
+    runAction("goto", ["goto-tab", String(address), String(url || ""), String(title || "")])
+  }
   function renameSession(id, name) {
     var n = String(name || "").trim()
     if (n === "") return
@@ -190,7 +328,8 @@ Item {
     var data = null
     try { data = JSON.parse(out) } catch (e) { data = null }
     if (exitCode !== 0 || !data) {
-      if (kind !== "autosave") setMessage(String(err || "").trim().split("\n").pop() || (kind + " failed"), true)
+      if (kind === "goto") Quickshell.execDetached(["notify-send", "-a", "Browser Sessions", "Could not switch tab", String(err || "").trim().split("\n").pop()])
+      else if (kind !== "autosave") setMessage(String(err || "").trim().split("\n").pop() || (kind + " failed"), true)
       else console.warn("[browser-sessions] autosave failed: " + err)
     } else if (kind === "save") {
       setMessage(data.saved ? "Saved “" + data.name + "”" : data.reason, !data.saved)
@@ -199,6 +338,10 @@ Item {
       if (data.tabsSkipped > 0) parts.push(data.tabsSkipped + " internal pages skipped")
       if (data.errors && data.errors.length) parts.push(data.errors.join("; "))
       setMessage(parts.join(" · "), data.errors && data.errors.length > 0)
+    } else if (kind === "goto") {
+      // The window has closed by now, so say it on the desktop.
+      if (!data.ok) Quickshell.execDetached(["notify-send", "-a", "Browser Sessions", "-i", "web-browser",
+                                             "Could not switch tab", data.reason || "Unknown error"])
     } else if (kind === "delete") {
       setMessage("Session deleted", false)
     } else if (kind === "rename") {
@@ -271,9 +414,16 @@ Item {
     function hide(): void { if (root.shell) root.shell.hide(root.pluginId) }
     function toggle(): void { if (root.shell) root.shell.toggle(root.pluginId, "") }
     function save(): string { root.saveNow(""); return "ok" }
+    // Reopen the most recently closed browser window from its saved session.
+    function reopenClosed(): string {
+      if (root.closedWindows.length === 0) return "none"
+      root.restoreClosed(root.closedWindows[0].address)
+      return "ok"
+    }
     function refresh(): string { root.refresh(); return "ok" }
     function summary(): string {
-      return JSON.stringify({ windows: root.browserWindowCount, tabs: root.liveTabCount, sessions: root.sessions.length })
+      return JSON.stringify({ windows: root.browserWindowCount, tabs: root.liveTabCount, sessions: root.sessions.length,
+                              closed: root.closedWindows.map(function(c) { return c.title + " [" + c.sessionId + ":" + c.windowIndex + "]" }) })
     }
   }
 

@@ -18,11 +18,13 @@
   ],
   "kinds": [
     "service",
-    "bar-widget"
+    "bar-widget",
+    "overlay"
   ],
   "entryPoints": {
     "service": "Service.qml",
-    "barWidget": "Panel.qml"
+    "barWidget": "Panel.qml",
+    "overlay": "Window.qml"
   },
   "barWidget": {
     "displayName": "Browser Sessions",
