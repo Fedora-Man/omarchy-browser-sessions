@@ -248,9 +248,13 @@ Item {
   property bool previewClosed: false
   property bool previewShown: false
   property var _pendingPreview: null
+  // The pointer is on the open preview: it stays open, and the cards under it
+  // do not take over.
+  property bool previewFrameHovered: false
 
   function hoverThumb(on, thumbItem, data, closed) {
     if (on) {
+      if (previewShown && previewFrameHovered) return
       _pendingPreview = { thumb: thumbItem, data: data, closed: closed }
       // Already showing one: switch straight away; otherwise wait a moment
       // so sweeping the pointer across the grid does not flash previews.
@@ -276,16 +280,23 @@ Item {
   function hidePreview() {
     _pendingPreview = null
     previewDelay.stop()
+    previewHide.stop()
     previewShown = false
     previewThumb = null
+    previewFrameHovered = false
+  }
+
+  function setPreviewFrameHovered(hovered) {
+    previewFrameHovered = hovered
+    if (!hovered) previewHide.restart()
   }
 
   onOpenedChanged: if (!opened) hidePreview()
 
   Timer { id: previewDelay; interval: 350; onTriggered: root.showPendingPreview() }
-  // A short grace period lets the pointer move to a neighbouring picture
-  // without the preview collapsing in between.
-  Timer { id: previewHide; interval: 120; onTriggered: if (!root._pendingPreview) root.hidePreview() }
+  // A grace period lets the pointer travel from the picture to the preview (or
+  // to a neighbouring picture) without the preview collapsing in between.
+  Timer { id: previewHide; interval: 300; onTriggered: if (!root._pendingPreview && !root.previewFrameHovered) root.hidePreview() }
 
   QtObject {
     id: placeholder
@@ -1204,8 +1215,10 @@ Item {
   // ======================================================================
 
   // A larger copy of the hovered window picture, grown from the thumbnail to
-  // the center of the window. It takes no input, so clicks still reach the card
-  // underneath (focus / restore).
+  // the center of the window. It stays open while the pointer is on it (or on
+  // the picture that opened it), hides the cards underneath from the pointer,
+  // and acts like its card: click to focus (or restore), with buttons to go to
+  // the window or move its tabs.
   component HoverPreview: Item {
     id: hp
     anchors.fill: parent
@@ -1214,6 +1227,24 @@ Item {
     Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
 
     readonly property var info: root.previewData || ({})
+    readonly property bool canMove: !root.previewClosed && !info.webApp && info.tabCount > 0
+
+    function activate(secondary) {
+      var d = hp.info
+      if (root.previewClosed) {
+        if (root.pick !== null) return
+        root.confirmOrRun("closed:" + d.address, (d.tabCount || 0) > root.svc.confirmTabThreshold,
+            function() { root.hidePreview(); root.svc.restoreClosed(d.address) })
+      } else if (root.pick !== null) {
+        root.hidePreview()
+        root.choosePickTarget(d)
+      } else if (secondary) {
+        if (hp.canMove) root.startMove(d)
+      } else {
+        root.hidePreview()
+        root.focusAndClose(d.address)
+      }
+    }
     readonly property real targetW: Math.min(Style.space(760), width * 0.6)
     readonly property real targetH: Math.round(targetW * 10 / 16) + caption.implicitHeight + Style.space(20)
 
@@ -1253,6 +1284,20 @@ Item {
       Behavior on width { enabled: frame.animate; NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
       Behavior on height { enabled: frame.animate; NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
 
+      HoverHandler {
+        blocking: true
+        enabled: root.previewShown
+        onHoveredChanged: root.setPreviewFrameHovered(hovered)
+      }
+
+      MouseArea {
+        anchors.fill: parent
+        enabled: root.previewShown
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        cursorShape: Qt.PointingHandCursor
+        onClicked: function(mouse) { hp.activate(mouse.button === Qt.RightButton) }
+      }
+
       Item {
         id: bigArea
         x: Style.space(6)
@@ -1288,10 +1333,40 @@ Item {
         }
       }
 
+      Row {
+        id: previewActions
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: Style.space(10)
+        spacing: Style.space(6)
+        visible: root.pick === null
+
+        Button {
+          visible: hp.canMove
+          text: "Move tabs\u2026"
+          iconText: "󰁔"
+          foreground: root.foreground
+          tooltipText: "Move this window's tabs into another window"
+          onClicked: root.startMove(hp.info)
+        }
+        Button {
+          readonly property string key: "closed:" + (hp.info.address || "")
+          text: root.previewClosed
+              ? (root.pendingConfirm === key ? "Open " + Model.plural(hp.info.tabCount || 0, "tab") + "?" : "Restore")
+              : "Go to window"
+          iconText: root.previewClosed ? "󰑓" : "󰭎"
+          foreground: root.foreground
+          bordered: true
+          active: root.pendingConfirm === key
+          onClicked: hp.activate(false)
+        }
+      }
+
       Column {
         id: caption
         anchors.left: parent.left
-        anchors.right: parent.right
+        anchors.right: previewActions.visible ? previewActions.left : parent.right
+        anchors.rightMargin: Style.space(10)
         anchors.bottom: parent.bottom
         anchors.margins: Style.space(10)
         spacing: Style.space(2)
@@ -1321,7 +1396,7 @@ Item {
           text: {
             var d = hp.info
             var parts = []
-            if (root.previewClosed) parts.push("Closed  \u00b7  click to restore")
+            if (root.previewClosed) parts.push("Closed")
             if (d.webApp) parts.push(d.site)
             if (d.workspace) parts.push(Model.workspaceLabel(d.workspace))
             if (!d.webApp && d.tabCount >= 0) parts.push(Model.plural(d.tabCount, "tab"))
@@ -1398,6 +1473,7 @@ Item {
   component WindowCard: CursorSurface {
     id: wcard
     property var win: ({})
+    readonly property bool canMove: !win.webApp && win.tabCount > 0
     foreground: root.foreground
     bordered: true
     hasCursor: cardMouse.containsMouse
@@ -1407,9 +1483,11 @@ Item {
       id: cardMouse
       anchors.fill: parent
       hoverEnabled: true
+      acceptedButtons: Qt.LeftButton | Qt.RightButton
       cursorShape: Qt.PointingHandCursor
-      onClicked: {
+      onClicked: function(mouse) {
         if (root.pick !== null) root.choosePickTarget(wcard.win)
+        else if (mouse.button === Qt.RightButton) { if (wcard.canMove) root.startMove(wcard.win) }
         else root.focusAndClose(wcard.win.address)
       }
     }
@@ -1557,34 +1635,6 @@ Item {
         }
       }
 
-      // Move this window's tabs into another window.
-      Rectangle {
-        anchors.top: parent.top
-        anchors.right: parent.right
-        anchors.margins: Style.space(6)
-        width: moveText.implicitWidth + Style.space(16)
-        height: moveText.implicitHeight + Style.space(8)
-        radius: height / 2
-        visible: root.pick === null && wcard.hasCursor && !wcard.win.webApp && wcard.win.tabCount > 0
-        color: Qt.rgba(root.background.r, root.background.g, root.background.b, 0.9)
-        border.width: 1
-        border.color: root.subtle
-        Text {
-          id: moveText
-          anchors.centerIn: parent
-          textFormat: Text.PlainText
-          text: "󰁔  Move tabs to\u2026"
-          color: root.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-        }
-        MouseArea {
-          anchors.fill: parent
-          cursorShape: Qt.PointingHandCursor
-          onClicked: root.startMove(wcard.win)
-        }
-      }
-
       Text {
         textFormat: Text.PlainText
         anchors.centerIn: parent
@@ -1599,7 +1649,7 @@ Item {
     Column {
       id: info
       anchors.left: thumb.left
-      anchors.right: thumb.right
+      anchors.right: moveButton.visible ? moveButton.left : thumb.right
       anchors.top: thumb.bottom
       anchors.topMargin: Style.space(9)
       anchors.leftMargin: Style.space(4)
@@ -1646,6 +1696,18 @@ Item {
         font.pixelSize: Style.font.bodySmall
         elide: Text.ElideRight
       }
+    }
+
+    // Move this window's tabs into another window (also: right-click the card).
+    Button {
+      id: moveButton
+      anchors.right: thumb.right
+      anchors.verticalCenter: info.verticalCenter
+      visible: wcard.canMove && root.pick === null
+      iconText: "󰁔"
+      tooltipText: "Move tabs to another window (or right-click the card)"
+      foreground: root.foreground
+      onClicked: root.startMove(wcard.win)
     }
   }
 
