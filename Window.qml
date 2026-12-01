@@ -30,6 +30,7 @@ Item {
   readonly property var borderSpec: Border.surfaceSpec("menu", "border", border, Math.max(1, Style.space(2)))
   readonly property color scrim: Commons.Color.menu.scrim
   readonly property color urgent: Commons.Color.urgent
+  readonly property color accent: Commons.Color.accent
   readonly property color dim: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.6)
   readonly property color subtle: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.07)
   readonly property string fontFamily: Style.font.family
@@ -42,6 +43,14 @@ Item {
   // Saved sessions + autosave live in a drawer so the window grid gets the
   // full width.
   property bool sessionsOpen: false
+  // Duplicate tabs view, replacing the grid.
+  property bool showDuplicates: false
+  property string dupScope: "all"      // "all" | "window" | "site"
+  // Choosing a target window: {kind: "move", address, title} or
+  // {kind: "restore", sid, windowIndex, label}.
+  property var pick: null
+  property string sharingSession: ""
+  property bool importOpen: false
 
   // ----- tab search -----
   property string query: ""
@@ -108,6 +117,123 @@ Item {
     if (!r || !r.address) return
     root.close()
     root.svc.gotoTab(r.address, r.url, r.title)
+  }
+
+  function gotoTabEntry(t) {
+    if (!t || !t.address) return
+    root.close()
+    root.svc.gotoTab(t.address, t.url, t.title)
+  }
+
+  // ----- duplicate tabs -----
+  // Groups of open tabs showing the same page (see Model.dupKey), across all
+  // windows or within each window, or every tab of the same site
+  // (Model.siteOf). For pages one copy is kept: a pinned one, else the one a
+  // window is showing, else the first. Pinned tabs are never closed.
+  function duplicateGroupsFor(scope) {
+    var groups = ({}), order = []
+    for (var i = 0; i < allTabs.length; i++) {
+      var t = allTabs[i]
+      if (t.webApp) continue
+      var k = scope === "site" ? Model.siteOf(t.url) : Model.dupKey(t.url)
+      if (!k) continue
+      if (scope === "window") k += "|" + (t.address || ("?" + t.windowTitle))
+      if (!groups[k]) { groups[k] = { key: k, tabs: [] }; order.push(k) }
+      groups[k].tabs.push(t)
+    }
+    var out = []
+    for (var j = 0; j < order.length; j++) {
+      var g = groups[order[j]]
+      if (g.tabs.length < 2) continue
+      // A site group keeps nothing: closing it closes all its tabs.
+      var keep = scope === "site" ? -1 : 0
+      if (keep === 0) {
+        for (var a = 0; a < g.tabs.length; a++) if (g.tabs[a].pinned) { keep = a; break }
+        if (!g.tabs[keep].pinned)
+          for (var b = 0; b < g.tabs.length; b++) if (g.tabs[b].active) { keep = b; break }
+      }
+      var extras = [], seen = ({}), nWindows = 0
+      for (var c = 0; c < g.tabs.length; c++) {
+        var tc = g.tabs[c]
+        var wk = tc.address || ("?" + tc.windowTitle)
+        if (!seen[wk]) { seen[wk] = true; nWindows++ }
+        if (c !== keep && !tc.pinned && tc.address) extras.push(tc)
+      }
+      out.push({ key: g.key, site: scope === "site",
+                 title: scope === "site" ? g.key : g.tabs[keep].title,
+                 url: scope === "site" ? g.key : g.tabs[keep].url, tabs: g.tabs,
+                 keep: keep, extras: extras, windowCount: nWindows })
+    }
+    out.sort(function(x, y) { return y.tabs.length - x.tabs.length })
+    return out
+  }
+
+  function extraCount(groups) {
+    var n = 0
+    for (var i = 0; i < groups.length; i++) n += groups[i].extras.length
+    return n
+  }
+
+  readonly property var duplicatesAll: duplicateGroupsFor("all")
+  readonly property var duplicateGroups: dupScope === "all" ? duplicatesAll : duplicateGroupsFor(dupScope)
+  readonly property int duplicateCount: extraCount(duplicatesAll)
+
+  function closeExtras(groups) {
+    var items = []
+    for (var i = 0; i < groups.length; i++)
+      for (var j = 0; j < groups[i].extras.length; j++) {
+        var e = groups[i].extras[j]
+        items.push({ address: e.address, url: e.url, index: e.index })
+      }
+    if (items.length === 0) return
+    // The browser needs keyboard focus to close tabs.
+    root.close()
+    root.svc.closeTabs(items)
+  }
+
+  function toggleDuplicates() {
+    root.showDuplicates = !root.showDuplicates
+    if (root.showDuplicates) {
+      searchField.text = ""
+      root.sessionsOpen = false
+      root.pick = null
+    }
+  }
+
+  // ----- choosing a target window -----
+  function startMove(win) {
+    hidePreview()
+    searchField.text = ""
+    root.showDuplicates = false
+    root.sessionsOpen = false
+    root.pick = { kind: "move", address: win.address, title: win.title }
+  }
+
+  function startRestoreInto(sid, windowIndex, label) {
+    hidePreview()
+    searchField.text = ""
+    root.showDuplicates = false
+    root.sessionsOpen = false
+    root.pick = { kind: "restore", sid: sid, windowIndex: windowIndex, label: label }
+  }
+
+  function isPickSource(win) {
+    return root.pick !== null && root.pick.kind === "move"
+        && Model.normAddress(root.pick.address) === Model.normAddress(win.address)
+  }
+
+  function choosePickTarget(win) {
+    var p = root.pick
+    if (!p || win.webApp || isPickSource(win)) return
+    root.pick = null
+    root.close()
+    if (p.kind === "move") root.svc.moveTabs(p.address, win.address)
+    else root.svc.restoreInto(p.sid, p.windowIndex, win.address)
+  }
+
+  function clip(text, n) {
+    var t = String(text || "")
+    return t.length > n ? t.slice(0, n - 1) + "\u2026" : t
   }
 
   // "https://www.example.com/a/b?c" -> "example.com/a/b?c"
@@ -194,6 +320,17 @@ Item {
     function restoreSession(id, w) {}
     function deleteSession(id) {}
     function renameSession(id, n) {}
+    property var shareTargets: ({ localsend: false, usb: [], clipboard: false })
+    property var importCandidates: []
+    property bool importScanning: false
+    function loadShareTargets() {}
+    function loadImportable() {}
+    function shareSession(id, via, device) {}
+    function importSession(path) {}
+    function restoreInto(id, w, a) {}
+    function moveTabs(s, d) {}
+    function closeTabs(items) {}
+    function gotoTab(a, u, t) {}
   }
 
   // ----- shell contract -----
@@ -204,6 +341,10 @@ Item {
     root.pendingConfirm = ""
     root.renamingSession = ""
     root.sessionsOpen = false
+    root.showDuplicates = false
+    root.pick = null
+    root.sharingSession = ""
+    root.importOpen = false
     searchField.text = ""
     root.svc.refresh()
     Qt.callLater(function() { root.focusSearch() })
@@ -335,10 +476,16 @@ Item {
         Keys.onPressed: function(event) {
           var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
           if (event.key === Qt.Key_Escape) {
-            if (root.renamingSession !== "") { root.renamingSession = ""; root.focusSearch() }
+            if (root.pick !== null) root.pick = null
+            else if (root.renamingSession !== "") { root.renamingSession = ""; root.focusSearch() }
             else if (root.searching) searchField.text = ""
+            else if (root.showDuplicates) root.showDuplicates = false
             else if (root.sessionsOpen) root.sessionsOpen = false
             else root.close()
+            event.accepted = true
+          } else if (ctrl && event.key === Qt.Key_D) {
+            // Ctrl+Shift+D: the search field keeps plain Ctrl+D (delete).
+            root.toggleDuplicates()
             event.accepted = true
           } else if (ctrl && event.key === Qt.Key_L) {
             root.sessionsOpen = !root.sessionsOpen
@@ -411,6 +558,16 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(8)
 
+            Button {
+              visible: root.duplicateCount > 0 || root.showDuplicates
+              text: "Duplicates  " + root.duplicateCount
+              iconText: "󰆏"
+              foreground: root.foreground
+              bordered: true
+              active: root.showDuplicates
+              tooltipText: "Tabs open more than once (Ctrl+Shift+D)"
+              onClicked: root.toggleDuplicates()
+            }
             Button {
               text: root.svc.busyAction === "save" ? "Saving…" : "Save session"
               iconText: "󰆓"
@@ -496,7 +653,7 @@ Item {
           // ----- open windows -----
           Flickable {
             id: windowsFlick
-            visible: !root.searching
+            visible: !root.searching && !root.showDuplicates
             onMovingChanged: if (moving) root.hidePreview()
             anchors.left: parent.left
             anchors.top: parent.top
@@ -512,10 +669,46 @@ Item {
 
             Column {
               id: windowsCol
-              width: windowsFlick.width
-              spacing: Style.space(14)
+              width: windowsFlick.width - Style.space(8)
+              spacing: Style.space(20)
 
-              SectionLabel { text: "OPEN WINDOWS" }
+              Rectangle {
+                visible: root.pick !== null
+                width: parent.width
+                height: visible ? Math.max(pickText.implicitHeight, pickCancel.implicitHeight) + Style.space(16) : 0
+                radius: root.cornerRadius
+                color: root.subtle
+                border.width: 1
+                border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.4)
+
+                Text {
+                  id: pickText
+                  textFormat: Text.PlainText
+                  anchors.left: parent.left
+                  anchors.leftMargin: Style.space(12)
+                  anchors.right: pickCancel.left
+                  anchors.rightMargin: Style.space(12)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: !root.pick ? ""
+                      : root.pick.kind === "move"
+                        ? "󰁔  Click the window to move the tabs of \u201c" + root.pick.title + "\u201d into. The original window closes once they arrive."
+                        : "󰁔  Click the window to open the tabs of \u201c" + root.pick.label + "\u201d in."
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  wrapMode: Text.WordWrap
+                }
+                Button {
+                  id: pickCancel
+                  anchors.right: parent.right
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "Cancel"
+                  foreground: root.foreground
+                  bordered: true
+                  onClicked: root.pick = null
+                }
+              }
 
               Text {
                 textFormat: Text.PlainText
@@ -535,26 +728,27 @@ Item {
                   width: windowsCol.width
                   spacing: Style.space(8)
 
-                  Text {
-                    textFormat: Text.PlainText
-                    text: (group.modelData.webApp
-                        ? "WEB APPS  ·  " + Model.plural(group.modelData.windows.length, "app")
-                        : group.modelData.glyph + "  " + group.modelData.name.toUpperCase()
-                          + "  ·  " + Model.plural(group.modelData.windows.length, "window")
-                          + (group.modelData.tabs >= 0 ? "  ·  " + Model.plural(group.modelData.tabs, "tab") : ""))
-                        + (group.modelData.closed.length > 0 ? "  ·  " + group.modelData.closed.length + " closed" : "")
-                    color: root.dim
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                    font.letterSpacing: 0.5
+                  GroupHeading {
+                    width: parent.width
+                    glyph: group.modelData.webApp ? "󰖟" : group.modelData.glyph
+                    title: group.modelData.webApp ? "Web apps" : group.modelData.name
+                    detail: {
+                      var d = group.modelData
+                      var parts = [d.webApp ? Model.plural(d.windows.length, "app") : Model.plural(d.windows.length, "window")]
+                      if (!d.webApp && d.tabs >= 0) parts.push(Model.plural(d.tabs, "tab"))
+                      if (d.closed.length > 0) parts.push(d.closed.length + " closed")
+                      return parts.join("  \u00b7  ")
+                    }
                   }
 
                   Flow {
                     id: cardFlow
                     width: parent.width
-                    spacing: Style.space(10)
-                    // As many ~260px columns as fit, stretched to fill.
-                    readonly property int columns: Math.max(1, Math.floor((width + spacing) / (Style.space(260) + spacing)))
+                    spacing: Style.space(12)
+                    // As many columns as fit, stretched to fill: browser windows
+                    // get wider cards than web apps.
+                    readonly property real minCard: Style.space(group.modelData.webApp ? 220 : 300)
+                    readonly property int columns: Math.max(1, Math.floor((width + spacing) / (minCard + spacing)))
                     readonly property real cardWidth: (width - spacing * (columns - 1)) / columns
 
                     Repeater {
@@ -576,6 +770,110 @@ Item {
                     }
                   }
                 }
+              }
+            }
+          }
+
+          // ----- duplicate tabs -----
+          Item {
+            id: dupView
+            anchors.fill: parent
+            visible: root.showDuplicates && !root.searching
+
+            readonly property int extras: root.extraCount(root.duplicateGroups)
+
+            Item {
+              id: dupHeader
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              height: Math.max(dupLabel.implicitHeight, dupControls.implicitHeight)
+
+              SectionLabel {
+                id: dupLabel
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.duplicateGroups.length === 0 ? (root.dupScope === "site" ? "NO SITE HAS SEVERAL TABS" : "NO DUPLICATE TABS")
+                    : root.dupScope === "site"
+                      ? (Model.plural(root.duplicateGroups.length, "site") + " with several tabs").toUpperCase()
+                      : (Model.plural(root.duplicateGroups.length, "page") + " open more than once  \u00b7  "
+                         + Model.plural(dupView.extras, "extra tab")).toUpperCase()
+              }
+
+              Row {
+                id: dupControls
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(6)
+
+                Button {
+                  text: "All windows"
+                  foreground: root.foreground
+                  active: root.dupScope === "all"
+                  tooltipText: "The same page open anywhere"
+                  onClicked: root.dupScope = "all"
+                }
+                Button {
+                  text: "Same window"
+                  foreground: root.foreground
+                  active: root.dupScope === "window"
+                  tooltipText: "The same page open twice in one window"
+                  onClicked: root.dupScope = "window"
+                }
+                Button {
+                  text: "Same site"
+                  foreground: root.foreground
+                  active: root.dupScope === "site"
+                  tooltipText: "All tabs of the same website (e.g. mail.google.com and docs.google.com)"
+                  onClicked: root.dupScope = "site"
+                }
+                Button {
+                  readonly property string key: "dup:all"
+                  visible: dupView.extras > 0 && root.dupScope !== "site"
+                  text: root.pendingConfirm === key ? "Close " + Model.plural(dupView.extras, "tab") + "?" : "Close all extra copies"
+                  foreground: root.pendingConfirm === key ? root.urgent : root.foreground
+                  bordered: true
+                  active: root.pendingConfirm === key
+                  onClicked: root.confirmOrRun(key, true, function() { root.closeExtras(root.duplicateGroups) })
+                }
+              }
+            }
+
+            Text {
+              id: dupHint
+              textFormat: Text.PlainText
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: dupHeader.bottom
+              anchors.topMargin: Style.space(6)
+              text: root.dupScope === "site"
+                  ? (root.duplicateGroups.length === 0 ? "Every site has only one tab open."
+                     : "Tabs grouped by website, most tabs first. Closing a site closes all of its tabs except pinned ones.")
+                  : root.duplicateGroups.length === 0
+                  ? (root.dupScope === "all" ? "Every open tab shows a different page." : "No window has the same page open twice.")
+                  : "One copy of each page is kept: a pinned one, else the one on screen. Tabs are closed with the browser's own shortcuts, so leave the keyboard alone for a moment."
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+
+            ListView {
+              id: dupList
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: dupHint.bottom
+              anchors.topMargin: Style.space(10)
+              anchors.bottom: parent.bottom
+              clip: true
+              spacing: Style.space(8)
+              boundsBehavior: Flickable.StopAtBounds
+              model: root.duplicateGroups
+              ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+              delegate: DupGroup {
+                required property var modelData
+                width: dupList.width - Style.space(8)
+                group: modelData
               }
             }
           }
@@ -680,7 +978,7 @@ Item {
                     horizontalAlignment: Text.AlignRight
                     text: rrow.modelData.webApp ? rrow.modelData.browserName + " web app"
                         : (rrow.modelData.active ? "Current tab" : "Tab " + (rrow.modelData.index + 1) + " of " + rrow.modelData.tabCount)
-                          + (rrow.modelData.workspace ? "  \u00b7  Workspace " + rrow.modelData.workspace : "")
+                          + (rrow.modelData.workspace ? "  \u00b7  " + Model.workspaceLabel(rrow.modelData.workspace) : "")
                     color: root.dim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
@@ -748,6 +1046,85 @@ Item {
               spacing: Style.space(8)
 
               SectionLabel { text: "SAVED SESSIONS" }
+
+              Button {
+                text: root.importOpen ? "Hide shared sessions" : "Import a shared session\u2026"
+                iconText: "󰇚"
+                foreground: root.foreground
+                bordered: true
+                tooltipText: "Session files received with LocalSend (Downloads) or on a USB drive"
+                onClicked: {
+                  root.importOpen = !root.importOpen
+                  if (root.importOpen) root.svc.loadImportable()
+                }
+              }
+
+              Column {
+                visible: root.importOpen
+                width: parent.width
+                spacing: Style.space(6)
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  visible: text !== ""
+                  text: root.svc.importScanning && root.svc.importCandidates.length === 0
+                      ? "Looking in Downloads and on USB drives\u2026"
+                      : (root.svc.importCandidates.length === 0
+                         ? "No shared session files (*.browser-session.json) in Downloads or on USB drives." : "")
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.WordWrap
+                }
+
+                Repeater {
+                  model: root.svc.importCandidates
+                  Item {
+                    id: irow
+                    required property var modelData
+                    width: parent.width
+                    implicitHeight: Math.max(itext.implicitHeight, ibtn.implicitHeight)
+
+                    Column {
+                      id: itext
+                      anchors.left: parent.left
+                      anchors.right: ibtn.left
+                      anchors.rightMargin: Style.space(8)
+                      anchors.verticalCenter: parent.verticalCenter
+                      Text {
+                        textFormat: Text.PlainText
+                        width: parent.width
+                        text: irow.modelData.name
+                        color: root.foreground
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.bodySmall
+                        elide: Text.ElideRight
+                      }
+                      Text {
+                        textFormat: Text.PlainText
+                        width: parent.width
+                        text: irow.modelData.source + "  \u00b7  " + Model.plural(irow.modelData.windowCount, "window")
+                            + "  \u00b7  " + Model.plural(irow.modelData.tabCount, "tab")
+                            + (irow.modelData.savedAt ? "  \u00b7  saved " + Model.absoluteTime(irow.modelData.savedAt) : "")
+                        color: root.dim
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        elide: Text.ElideRight
+                      }
+                    }
+                    Button {
+                      id: ibtn
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: irow.modelData.imported ? "Import again" : "Import"
+                      foreground: root.foreground
+                      bordered: !irow.modelData.imported
+                      onClicked: root.svc.importSession(irow.modelData.path)
+                    }
+                  }
+                }
+              }
 
               Text {
                 textFormat: Text.PlainText
@@ -931,12 +1308,22 @@ Item {
         Text {
           textFormat: Text.PlainText
           width: parent.width
+          visible: !!hp.info.url
+          text: hp.info.url || ""
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+          elide: Text.ElideMiddle
+        }
+        Text {
+          textFormat: Text.PlainText
+          width: parent.width
           text: {
             var d = hp.info
             var parts = []
             if (root.previewClosed) parts.push("Closed  \u00b7  click to restore")
             if (d.webApp) parts.push(d.site)
-            if (d.workspace) parts.push("Workspace " + d.workspace)
+            if (d.workspace) parts.push(Model.workspaceLabel(d.workspace))
             if (!d.webApp && d.tabCount >= 0) parts.push(Model.plural(d.tabCount, "tab"))
             return parts.join("  \u00b7  ")
           }
@@ -946,6 +1333,56 @@ Item {
           elide: Text.ElideRight
         }
       }
+    }
+  }
+
+  component GroupHeading: Item {
+    id: gh
+    property string glyph: ""
+    property string title: ""
+    property string detail: ""
+    implicitHeight: Math.max(ghGlyph.implicitHeight, ghTitle.implicitHeight)
+
+    Text {
+      id: ghGlyph
+      textFormat: Text.PlainText
+      anchors.left: parent.left
+      anchors.verticalCenter: parent.verticalCenter
+      text: gh.glyph
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.title
+    }
+    Text {
+      id: ghTitle
+      textFormat: Text.PlainText
+      anchors.left: ghGlyph.right
+      anchors.leftMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+      text: gh.title
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.subtitle
+      font.weight: Font.DemiBold
+    }
+    Text {
+      id: ghDetail
+      textFormat: Text.PlainText
+      anchors.left: ghTitle.right
+      anchors.leftMargin: Style.space(10)
+      anchors.verticalCenter: parent.verticalCenter
+      text: gh.detail
+      color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.bodySmall
+    }
+    Rectangle {
+      anchors.left: ghDetail.right
+      anchors.leftMargin: Style.space(14)
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      height: 1
+      color: root.subtle
     }
   }
 
@@ -964,14 +1401,17 @@ Item {
     foreground: root.foreground
     bordered: true
     hasCursor: cardMouse.containsMouse
-    implicitHeight: thumb.height + info.implicitHeight + Style.space(24)
+    implicitHeight: thumb.height + info.implicitHeight + Style.space(26)
 
     MouseArea {
       id: cardMouse
       anchors.fill: parent
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
-      onClicked: root.focusAndClose(wcard.win.address)
+      onClicked: {
+        if (root.pick !== null) root.choosePickTarget(wcard.win)
+        else root.focusAndClose(wcard.win.address)
+      }
     }
 
     Rectangle {
@@ -979,24 +1419,30 @@ Item {
       HoverHandler {
         onHoveredChanged: root.hoverThumb(hovered, thumb, wcard.win, false)
       }
-      x: Style.space(8)
-      y: Style.space(8)
-      width: parent.width - Style.space(16)
+      x: Style.space(6)
+      y: Style.space(6)
+      width: parent.width - Style.space(12)
       height: Math.round(width * 10 / 16)
       radius: Math.max(0, root.cornerRadius - 2)
       color: root.subtle
       clip: true
 
+      // Fills the picture (no bars beside narrow or wide windows), cropped from
+      // the top so the page header stays in view. The hover preview shows all.
       ScreencopyView {
         id: preview
-        anchors.centerIn: parent
-        width: implicitWidth
-        height: implicitHeight
+        readonly property real ratio: sourceSize.width > 0 && sourceSize.height > 0
+            ? sourceSize.width / sourceSize.height : thumb.width / Math.max(1, thumb.height)
+        readonly property bool wider: ratio > thumb.width / Math.max(1, thumb.height)
+        width: wider ? Math.round(thumb.height * ratio) : thumb.width
+        height: wider ? thumb.height : Math.round(thumb.width / ratio)
+        x: Math.round((thumb.width - width) / 2)
+        y: 0
         // Capture only while the window is open.
         captureSource: root.opened && wcard.win.toplevel ? wcard.win.toplevel.wayland : null
         live: root.opened
         paintCursor: false
-        constraintSize: Qt.size(thumb.width, thumb.height)
+        constraintSize: Qt.size(width, height)
       }
 
       // Keep a picture of the window on disk, so it can still be shown
@@ -1016,6 +1462,129 @@ Item {
         }
       }
 
+      // While choosing a target window.
+      Rectangle {
+        anchors.fill: parent
+        visible: root.pick !== null
+        color: Qt.rgba(root.background.r, root.background.g, root.background.b,
+                       root.isPickSource(wcard.win) || wcard.win.webApp ? 0.75 : (wcard.hasCursor ? 0.1 : 0.35))
+        Rectangle {
+          anchors.centerIn: parent
+          width: pickHint.implicitWidth + Style.space(20)
+          height: pickHint.implicitHeight + Style.space(10)
+          radius: height / 2
+          color: Qt.rgba(root.background.r, root.background.g, root.background.b, 0.9)
+          border.width: 1
+          border.color: wcard.hasCursor && !root.isPickSource(wcard.win) && !wcard.win.webApp ? root.foreground : root.subtle
+          Text {
+            id: pickHint
+            textFormat: Text.PlainText
+            anchors.centerIn: parent
+            text: root.isPickSource(wcard.win) ? "Moving from here"
+                : wcard.win.webApp ? "Web app"
+                : (root.pick && root.pick.kind === "move" ? "󰁔  Move tabs here" : "󰁔  Open tabs here")
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+          }
+        }
+      }
+
+      // The page the window is showing, as an address strip over a fade.
+      Rectangle {
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        visible: !!wcard.win.url && root.pick === null
+        height: urlRow.implicitHeight + Style.space(22)
+        gradient: Gradient {
+          GradientStop { position: 0.0; color: Qt.rgba(root.background.r, root.background.g, root.background.b, 0) }
+          GradientStop { position: 0.55; color: Qt.rgba(root.background.r, root.background.g, root.background.b, 0.85) }
+          GradientStop { position: 1.0; color: Qt.rgba(root.background.r, root.background.g, root.background.b, 0.95) }
+        }
+        Row {
+          id: urlRow
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.bottom: parent.bottom
+          anchors.leftMargin: Style.space(10)
+          anchors.rightMargin: Style.space(10)
+          anchors.bottomMargin: Style.space(7)
+          spacing: Style.space(6)
+          Text {
+            id: urlIcon
+            textFormat: Text.PlainText
+            anchors.verticalCenter: parent.verticalCenter
+            text: /^https:/i.test(wcard.win.url || "") ? "󰌾" : "󰖟"
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+          Text {
+            textFormat: Text.PlainText
+            anchors.verticalCenter: parent.verticalCenter
+            width: parent.width - urlIcon.width - parent.spacing
+            text: root.shortUrl(wcard.win.url)
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            elide: Text.ElideMiddle
+          }
+        }
+      }
+
+      // Tab count.
+      Rectangle {
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.margins: Style.space(6)
+        visible: !wcard.win.webApp && root.pick === null
+        width: tabsText.implicitWidth + Style.space(14)
+        height: tabsText.implicitHeight + Style.space(6)
+        radius: height / 2
+        color: Qt.rgba(root.background.r, root.background.g, root.background.b, 0.9)
+        border.width: 1
+        border.color: root.subtle
+        Text {
+          id: tabsText
+          anchors.centerIn: parent
+          textFormat: Text.PlainText
+          text: "󰓩  " + (wcard.win.tabCount >= 0 ? wcard.win.tabCount : (root.svc.loaded ? "?" : "\u2026"))
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          font.weight: Font.DemiBold
+        }
+      }
+
+      // Move this window's tabs into another window.
+      Rectangle {
+        anchors.top: parent.top
+        anchors.right: parent.right
+        anchors.margins: Style.space(6)
+        width: moveText.implicitWidth + Style.space(16)
+        height: moveText.implicitHeight + Style.space(8)
+        radius: height / 2
+        visible: root.pick === null && wcard.hasCursor && !wcard.win.webApp && wcard.win.tabCount > 0
+        color: Qt.rgba(root.background.r, root.background.g, root.background.b, 0.9)
+        border.width: 1
+        border.color: root.subtle
+        Text {
+          id: moveText
+          anchors.centerIn: parent
+          textFormat: Text.PlainText
+          text: "󰁔  Move tabs to\u2026"
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+        MouseArea {
+          anchors.fill: parent
+          cursorShape: Qt.PointingHandCursor
+          onClicked: root.startMove(wcard.win)
+        }
+      }
+
       Text {
         textFormat: Text.PlainText
         anchors.centerIn: parent
@@ -1032,17 +1601,34 @@ Item {
       anchors.left: thumb.left
       anchors.right: thumb.right
       anchors.top: thumb.bottom
-      anchors.topMargin: Style.space(8)
+      anchors.topMargin: Style.space(9)
+      anchors.leftMargin: Style.space(4)
+      anchors.rightMargin: Style.space(4)
       spacing: Style.space(3)
 
-      Text {
-        textFormat: Text.PlainText
+      Row {
         width: parent.width
-        text: wcard.win.title || "(untitled)"
-        color: root.foreground
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body
-        elide: Text.ElideRight
+        spacing: Style.space(6)
+        // The window that had focus before this one opened.
+        Text {
+          id: activeDot
+          visible: !!wcard.win.activated
+          anchors.verticalCenter: parent.verticalCenter
+          textFormat: Text.PlainText
+          text: "●"
+          color: root.accent
+          font.pixelSize: Style.font.caption
+        }
+        Text {
+          textFormat: Text.PlainText
+          width: parent.width - (activeDot.visible ? activeDot.width + parent.spacing : 0)
+          text: wcard.win.title || "(untitled)"
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+          font.weight: Font.Medium
+          elide: Text.ElideRight
+        }
       }
 
       Text {
@@ -1050,12 +1636,9 @@ Item {
         width: parent.width
         text: {
           var parts = []
-          if (wcard.win.webApp) parts.push(wcard.win.site)
-          if (wcard.win.workspace !== "") parts.push("Workspace " + wcard.win.workspace)
-          if (!wcard.win.webApp) {
-            if (wcard.win.tabCount >= 0) parts.push(Model.plural(wcard.win.tabCount, "tab"))
-            else parts.push(root.svc.loaded ? "? tabs" : "…")
-          }
+          // Web apps: the address strip already names the site.
+          if (wcard.win.workspace !== "") parts.push(Model.workspaceLabel(wcard.win.workspace))
+          if (wcard.win.activated) parts.push("last active")
           return parts.join("  ·  ")
         }
         color: root.dim
@@ -1074,14 +1657,15 @@ Item {
     foreground: root.foreground
     bordered: true
     hasCursor: closedMouse.containsMouse
-    implicitHeight: cthumb.height + cinfo.implicitHeight + Style.space(24)
+    implicitHeight: cthumb.height + cinfo.implicitHeight + Style.space(26)
+    opacity: root.pick !== null ? 0.4 : 1
 
     MouseArea {
       id: closedMouse
       anchors.fill: parent
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
-      onClicked: root.confirmOrRun(ccard.key, (ccard.entry.tabCount || 0) > root.svc.confirmTabThreshold,
+      onClicked: if (root.pick === null) root.confirmOrRun(ccard.key, (ccard.entry.tabCount || 0) > root.svc.confirmTabThreshold,
           function() { root.svc.restoreClosed(ccard.entry.address) })
     }
 
@@ -1090,9 +1674,9 @@ Item {
       HoverHandler {
         onHoveredChanged: root.hoverThumb(hovered, cthumb, ccard.entry, true)
       }
-      x: Style.space(8)
-      y: Style.space(8)
-      width: parent.width - Style.space(16)
+      x: Style.space(6)
+      y: Style.space(6)
+      width: parent.width - Style.space(12)
       height: Math.round(width * 10 / 16)
       radius: Math.max(0, root.cornerRadius - 2)
       color: root.subtle
@@ -1101,7 +1685,8 @@ Item {
       Image {
         id: lastPicture
         anchors.fill: parent
-        fillMode: Image.PreserveAspectFit
+        fillMode: Image.PreserveAspectCrop
+        verticalAlignment: Image.AlignTop
         asynchronous: true
         cache: false
         source: {
@@ -1175,7 +1760,9 @@ Item {
       anchors.left: cthumb.left
       anchors.right: cthumb.right
       anchors.top: cthumb.bottom
-      anchors.topMargin: Style.space(8)
+      anchors.topMargin: Style.space(9)
+      anchors.leftMargin: Style.space(4)
+      anchors.rightMargin: Style.space(4)
       spacing: Style.space(3)
 
       Text {
@@ -1206,6 +1793,112 @@ Item {
     }
   }
 
+  component DupGroup: CursorSurface {
+    id: dg
+    property var group: ({ tabs: [], extras: [] })
+    foreground: root.foreground
+    bordered: true
+    implicitHeight: dgCol.implicitHeight + Style.space(16)
+
+    Column {
+      id: dgCol
+      x: Style.space(12)
+      y: Style.space(8)
+      width: parent.width - Style.space(24)
+      spacing: Style.space(4)
+
+      Item {
+        width: parent.width
+        implicitHeight: Math.max(dgTitle.implicitHeight, dgClose.implicitHeight)
+
+        Column {
+          id: dgTitle
+          anchors.left: parent.left
+          anchors.right: dgClose.left
+          anchors.rightMargin: Style.space(12)
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(2)
+          Text {
+            textFormat: Text.PlainText
+            width: parent.width
+            text: dg.group.title || dg.group.url
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+            font.weight: Font.DemiBold
+            elide: Text.ElideRight
+          }
+          Text {
+            textFormat: Text.PlainText
+            width: parent.width
+            text: dg.group.tabs.length + (dg.group.site ? " tabs" : " copies")
+                + (dg.group.windowCount > 1 ? " in " + dg.group.windowCount + " windows" : " in one window")
+                + (dg.group.site ? "" : "  \u00b7  " + root.shortUrl(dg.group.url))
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            elide: Text.ElideMiddle
+          }
+        }
+
+        Button {
+          id: dgClose
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          readonly property string key: "dupgroup:" + dg.group.key
+          visible: dg.group.extras.length > 0
+          text: dg.group.site
+              ? (root.pendingConfirm === key ? "Close " + Model.plural(dg.group.extras.length, "tab") + "?" : "Close " + Model.plural(dg.group.extras.length, "tab"))
+              : "Close " + (dg.group.extras.length === 1 ? "extra copy" : dg.group.extras.length + " extra copies")
+          foreground: root.pendingConfirm === key ? root.urgent : root.foreground
+          bordered: true
+          active: root.pendingConfirm === key
+          onClicked: root.confirmOrRun(key, dg.group.site, function() { root.closeExtras([dg.group]) })
+        }
+      }
+
+      Repeater {
+        model: dg.group.tabs
+        Item {
+          id: dgRow
+          required property var modelData
+          required property int index
+          width: dgCol.width
+          implicitHeight: Math.max(dgWhere.implicitHeight, dgGo.implicitHeight)
+
+          Text {
+            id: dgWhere
+            textFormat: Text.PlainText
+            anchors.left: parent.left
+            anchors.leftMargin: Style.space(8)
+            anchors.right: dgGo.left
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            text: (dg.group.site ? root.clip(dgRow.modelData.title, 70) + "  \u00b7  " : "")
+                + (dgRow.index === dg.group.keep ? "Kept  \u00b7  " : "")
+                + (dgRow.modelData.pinned ? "Pinned  \u00b7  " : "")
+                + (dgRow.modelData.workspace ? Model.workspaceLabel(dgRow.modelData.workspace) + "  \u00b7  " : "")
+                + (dgRow.modelData.active ? "on screen" : "tab " + (dgRow.modelData.index + 1) + " of " + dgRow.modelData.tabCount)
+                + "  \u00b7  window \u201c" + root.clip(dgRow.modelData.windowTitle, 48) + "\u201d"
+            color: dgRow.index === dg.group.keep || dg.group.site ? root.foreground : root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            elide: Text.ElideRight
+          }
+          Button {
+            id: dgGo
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            visible: !!dgRow.modelData.address
+            text: "Go"
+            foreground: root.foreground
+            onClicked: root.gotoTabEntry(dgRow.modelData)
+          }
+        }
+      }
+    }
+  }
+
   component SessionRow: CursorSurface {
     id: srow
     property var session: ({})
@@ -1214,19 +1907,27 @@ Item {
     readonly property bool renaming: root.renamingSession === sid
     foreground: root.foreground
     bordered: true
-    implicitHeight: body.implicitHeight + Style.space(16)
+    implicitHeight: body.implicitHeight + Style.space(20)
 
     Column {
       id: body
-      x: Style.space(10)
-      y: Style.space(8)
-      width: parent.width - Style.space(20)
+      x: Style.space(12)
+      y: Style.space(10)
+      width: parent.width - Style.space(24)
       spacing: Style.space(4)
 
-      Row {
+      // Name, badge and age.
+      Item {
         width: parent.width
-        spacing: Style.space(6)
+        implicitHeight: nameRow.implicitHeight
         visible: !srow.renaming
+
+        Row {
+          id: nameRow
+          anchors.left: parent.left
+          anchors.right: ageText.left
+          anchors.rightMargin: Style.space(8)
+          spacing: Style.space(6)
 
         Text {
           textFormat: Text.PlainText
@@ -1240,7 +1941,7 @@ Item {
         }
         Rectangle {
           id: autoBadge
-          visible: !!srow.session.auto
+          visible: !!srow.session.auto || !!srow.session.imported
           anchors.verticalCenter: parent.verticalCenter
           width: visible ? badgeText.implicitWidth + Style.space(10) : 0
           height: badgeText.implicitHeight + Style.space(2)
@@ -1250,11 +1951,23 @@ Item {
             id: badgeText
             textFormat: Text.PlainText
             anchors.centerIn: parent
-            text: "auto"
+            text: srow.session.imported ? "shared" : "auto"
             color: root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
           }
+        }
+        }
+
+        Text {
+          id: ageText
+          textFormat: Text.PlainText
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          text: Model.relativeTime(srow.session.savedAt, root.svc.nowMs)
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
         }
       }
 
@@ -1289,21 +2002,12 @@ Item {
       Text {
         textFormat: Text.PlainText
         width: parent.width
-        text: Model.relativeTime(srow.session.savedAt, root.svc.nowMs) + "  ·  " + Model.absoluteTime(srow.session.savedAt)
-        color: root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-        elide: Text.ElideRight
-      }
-
-      Text {
-        textFormat: Text.PlainText
-        width: parent.width
         text: {
           var s = srow.session
-          var parts = [(s.browsers || []).join(", "), Model.plural(s.windowCount || 0, "window"), Model.plural(s.tabCount || 0, "tab")]
+          var parts = [Model.plural(s.tabCount || 0, "tab"), Model.plural(s.windowCount || 0, "window")]
           if (s.webAppCount > 0) parts.push(Model.plural(s.webAppCount, "web app"))
           if (s.pinnedCount > 0) parts.push(s.pinnedCount + " pinned")
+          parts.push((s.browsers || []).join(", "))
           return parts.join("  ·  ")
         }
         color: root.foreground
@@ -1314,19 +2018,29 @@ Item {
 
       Text {
         textFormat: Text.PlainText
-        visible: (srow.session.topDomains || []).length > 0
         width: parent.width
-        text: (srow.session.topDomains || []).join("  ·  ")
+        // Default names already carry the date and time.
+        text: {
+          var when = Model.absoluteTime(srow.session.savedAt)
+          var hhmm = when.slice(-5)
+          var parts = String(srow.session.name || "").indexOf(hhmm) === -1 ? [when] : []
+          return parts.concat(srow.session.topDomains || []).join("  ·  ")
+        }
         color: root.dim
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         elide: Text.ElideRight
       }
 
-      Flow {
+      Item {
         width: parent.width
+        implicitHeight: Math.max(primaryActions.implicitHeight, iconActions.implicitHeight) + Style.space(6)
+
+      Row {
+        id: primaryActions
+        anchors.left: parent.left
+        anchors.bottom: parent.bottom
         spacing: Style.space(6)
-        topPadding: Style.space(4)
 
         Button {
           readonly property string key: "restore:" + srow.sid
@@ -1345,6 +2059,30 @@ Item {
           foreground: root.foreground
           onClicked: root.expandedSession = srow.expanded ? "" : srow.sid
         }
+      }
+
+      Row {
+        id: iconActions
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        spacing: Style.space(2)
+
+        Button {
+          iconText: "󰁔"
+          tooltipText: "Open the tabs in an open window"
+          foreground: root.foreground
+          onClicked: root.startRestoreInto(srow.sid, -1, srow.session.name || srow.sid)
+        }
+        Button {
+          iconText: "󰒗"
+          tooltipText: "Share"
+          foreground: root.foreground
+          active: root.sharingSession === srow.sid
+          onClicked: {
+            root.sharingSession = root.sharingSession === srow.sid ? "" : srow.sid
+            if (root.sharingSession !== "") root.svc.loadShareTargets()
+          }
+        }
         Button {
           iconText: "󰏫"
           tooltipText: "Rename"
@@ -1359,6 +2097,78 @@ Item {
           foreground: root.pendingConfirm === key ? root.urgent : root.foreground
           active: root.pendingConfirm === key
           onClicked: root.confirmOrRun(key, true, function() { root.svc.deleteSession(srow.sid) })
+        }
+      }
+      }
+
+      // Share
+      Column {
+        visible: root.sharingSession === srow.sid
+        width: parent.width
+        spacing: Style.space(6)
+        topPadding: Style.space(4)
+
+        Text {
+          textFormat: Text.PlainText
+          width: parent.width
+          text: "Sends a session file (import it in Browser Sessions on another computer) and a page of links that opens anywhere."
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+
+        Flow {
+          width: parent.width
+          spacing: Style.space(6)
+
+          Button {
+            visible: !!root.svc.shareTargets.localsend
+            text: "LocalSend"
+            iconText: "󰒊"
+            foreground: root.foreground
+            bordered: true
+            tooltipText: "Opens LocalSend to pick a nearby device"
+            onClicked: root.svc.shareSession(srow.sid, "localsend", "")
+          }
+          Button {
+            text: "Gmail"
+            iconText: "󰊫"
+            foreground: root.foreground
+            bordered: true
+            tooltipText: "New Gmail message with the session's links"
+            onClicked: root.svc.shareSession(srow.sid, "gmail", "")
+          }
+          Repeater {
+            model: root.svc.shareTargets.usb || []
+            Button {
+              required property var modelData
+              text: "USB \u00b7 " + modelData.label
+              iconText: "󰕓"
+              foreground: root.foreground
+              bordered: true
+              tooltipText: "Copy to \u201cBrowser Sessions\u201d on " + modelData.label + (modelData.size ? " (" + modelData.size + ")" : "")
+              onClicked: root.svc.shareSession(srow.sid, "usb", modelData.device)
+            }
+          }
+          Button {
+            visible: !!root.svc.shareTargets.clipboard
+            text: "Copy links"
+            iconText: "󰌹"
+            foreground: root.foreground
+            onClicked: root.svc.shareSession(srow.sid, "clipboard", "")
+          }
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          width: parent.width
+          text: ((root.svc.shareTargets.usb || []).length === 0 ? "Plug in a USB drive to copy the session to it. " : "")
+              + "Shared files include every tab's full address, which can contain sign-in tokens."
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
         }
       }
 
@@ -1381,7 +2191,7 @@ Item {
             Column {
               id: wtext
               anchors.left: parent.left
-              anchors.right: wbtn.left
+              anchors.right: wintoBtn.left
               anchors.rightMargin: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
               Text {
@@ -1397,12 +2207,25 @@ Item {
                 textFormat: Text.PlainText
                 width: parent.width
                 text: (wrow.modelData.webApp ? wrow.modelData.browser + " web app" : wrow.modelData.browser + "  ·  " + Model.plural(wrow.modelData.tabCount, "tab"))
-                    + (wrow.modelData.workspace ? "  ·  was on workspace " + wrow.modelData.workspace : "")
+                    + (wrow.modelData.workspace ? "  ·  was on " + Model.workspaceLabel(wrow.modelData.workspace).toLowerCase() : "")
                 color: root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 elide: Text.ElideRight
               }
+            }
+
+            Button {
+              id: wintoBtn
+              anchors.right: wbtn.left
+              anchors.rightMargin: Style.space(4)
+              anchors.verticalCenter: parent.verticalCenter
+              visible: !wrow.modelData.webApp
+              width: visible ? implicitWidth : 0
+              iconText: "󰁔"
+              tooltipText: "Open these tabs in an open window"
+              foreground: root.foreground
+              onClicked: root.startRestoreInto(srow.sid, wrow.modelData.index, wrow.modelData.title || srow.session.name)
             }
 
             Button {

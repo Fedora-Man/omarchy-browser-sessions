@@ -24,6 +24,13 @@ Commands (all print JSON on stdout):
   rename ID NAME
   thumbs-gc [ADDRESS ...]      delete window pictures not in the list
   goto-tab ADDRESS URL [TITLE] focus a window and switch to one of its tabs
+  close-tabs JSON              close tabs: [{"address", "url", "index"}]
+  move-tabs SRC DST [--keep K] move a window's tabs into another window
+  restore ID --into ADDRESS    open a saved session's tabs in an open window
+  share ID --via localsend|gmail|usb|clipboard [--device DEV]
+  share-targets                LocalSend / USB drives available for sharing
+  importable                   shared session files in Downloads and on USB drives
+  import PATH                  add a shared session file to the saved sessions
 
 Standard library only.
 """
@@ -32,17 +39,20 @@ import argparse
 import configparser
 import glob
 import hashlib
+import html
 import json
 import os
 import re
+import shlex
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import time
 from collections import Counter
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 HOME = os.path.expanduser("~")
 DATA_DIR = os.path.join(
@@ -601,6 +611,9 @@ def summarize(doc, path):
         "name": doc.get("name") or doc["id"],
         "savedAt": doc.get("savedAt", ""),
         "auto": bool(doc.get("auto")),
+        "imported": bool(doc.get("importedFrom")),
+        "importedFrom": doc.get("importedFrom", ""),
+        "importedAt": doc.get("importedAt", ""),
         "browsers": sorted({b.get("name", b["key"]) for b in doc.get("browsers", [])}),
         "windowCount": len(windows) - len(web_apps),
         "webAppCount": len(web_apps),
@@ -634,7 +647,8 @@ def list_sessions():
                 out.append(summarize(doc, path))
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
             continue
-    out.sort(key=lambda s: s["savedAt"], reverse=True)
+    # An imported session sorts by when it arrived.
+    out.sort(key=lambda s: max(s["savedAt"], s["importedAt"]), reverse=True)
     return out
 
 
@@ -716,28 +730,67 @@ def wtype(*args):
     subprocess.run(["wtype", *args], timeout=20, check=False)
 
 
-def goto_tab(address, url, title=""):
-    """Focus a browser window and switch to the tab showing url.
-
-    Browsers offer no API for this, so it is done with the browser's own
-    keyboard shortcuts: jump to the first (or last) tab, then step with
-    Ctrl+PageDown (or Ctrl+PageUp) from whichever end is closer. The tab's
-    position is re-read from the session file now, so it is as fresh as the
-    browser's last write. The result is checked against the window title.
-    """
-    state = live()
-    target = None
+def find_window(state, address):
+    """(browser, window) in live state with this Hyprland address, or None."""
+    if not norm_addr(address):
+        return None
     for b in state["browsers"]:
         for w in b["windows"]:
-            if norm_addr(w.get("address")) == norm_addr(address):
-                target = (b, w)
+            if w.get("address") and norm_addr(w["address"]) == norm_addr(address):
+                return b, w
+    return None
+
+
+def focus_address(address):
+    """Focus a window by Hyprland address; True once it is the active window."""
     addr = "0x" + norm_addr(address)
     subprocess.run(["hyprctl", "dispatch", f'hl.dsp.focus({{window = hl.get_window("address:{addr}")}})'],
                    capture_output=True, timeout=3)
     deadline = time.time() + 1.5
     while time.time() < deadline and norm_addr(hypr_active().get("address")) != norm_addr(address):
         time.sleep(0.05)
-    if norm_addr(hypr_active().get("address")) != norm_addr(address):
+    return norm_addr(hypr_active().get("address")) == norm_addr(address)
+
+
+def close_window(address):
+    addr = "0x" + norm_addr(address)
+    subprocess.run(["hyprctl", "dispatch", f'hl.dsp.window.close({{ window = "address:{addr}" }})'],
+                   capture_output=True, timeout=3)
+
+
+def switch_tab(tabs, index, family):
+    """Switch the focused browser window to tabs[index]; True if its title
+    then matches that tab.
+
+    Browsers offer no API for this, so it is done with the browser's own
+    keyboard shortcuts: jump to the first (or last) tab, then step with
+    Ctrl+PageDown (or Ctrl+PageUp) from whichever end is closer.
+    """
+    n = len(tabs)
+    if n > 1:
+        jump = "alt" if family == "firefox" else "ctrl"   # Firefox on Linux: Alt+1..9
+        time.sleep(0.12)
+        if index <= (n - 1) - index:
+            steps, first, step_key = index, "1", "Page_Down"
+        else:
+            steps, first, step_key = (n - 1) - index, "9", "Page_Up"
+        wtype("-M", jump, "-k", first, "-m", jump)
+        if steps:
+            time.sleep(0.05)
+            wtype("-d", "4", "-M", "ctrl", *sum((["-k", step_key] for _ in range(steps)), []), "-m", "ctrl")
+    # Check: the window title should now start with the tab title.
+    time.sleep(0.35)
+    want = tabs[index]["title"]
+    got = hypr_active().get("title", "")
+    return not want or want == tabs[index]["url"] or title_matches(got, want) or got.startswith(want)
+
+
+def goto_tab(address, url, title=""):
+    """Focus a browser window and switch to the tab showing url. The tab's
+    position is re-read from the session file now, so it is as fresh as the
+    browser's last write."""
+    target = find_window(live(), address)
+    if not focus_address(address):
         return {"ok": False, "reason": "Could not focus the window"}
     if not target:
         return {"ok": False, "reason": "Window focused, but its tabs are not known yet"}
@@ -754,25 +807,454 @@ def goto_tab(address, url, title=""):
     if index is None:
         return {"ok": False, "reason": "That tab is no longer open"}
 
-    n = len(tabs)
-    jump = "alt" if b["family"] == "firefox" else "ctrl"   # Firefox on Linux: Alt+1..9
-    time.sleep(0.12)
-    if index <= (n - 1) - index:
-        steps, first, step_key = index, "1", "Page_Down"
-    else:
-        steps, first, step_key = (n - 1) - index, "9", "Page_Up"
-    wtype("-M", jump, "-k", first, "-m", jump)
-    if steps:
-        time.sleep(0.05)
-        wtype("-d", "4", "-M", "ctrl", *sum((["-k", step_key] for _ in range(steps)), []), "-m", "ctrl")
-
-    # Check: the window title should now start with the tab title.
-    time.sleep(0.35)
-    want = tabs[index]["title"]
-    got = hypr_active().get("title", "")
-    ok = not want or want == tabs[index]["url"] or title_matches(got, want) or got.startswith(want)
-    return {"ok": ok, "index": index, "tabs": n,
+    ok = switch_tab(tabs, index, b["family"])
+    return {"ok": ok, "index": index, "tabs": len(tabs),
             **({} if ok else {"reason": "Switched tabs, but the window shows a different page; the browser may not have saved recent tab changes yet"})}
+
+
+def close_tabs(items):
+    """Close specific tabs: items are {address, url, index}. Each tab is
+    switched to and checked against the window title before Ctrl+W, and tabs
+    are closed from the highest index down so earlier positions stay valid.
+    Pinned tabs are never closed."""
+    state = live()
+    by_addr = {}
+    for it in items:
+        by_addr.setdefault(norm_addr(it.get("address")), []).append(it)
+    closed, problems = 0, []
+    for addr, its in by_addr.items():
+        found = find_window(state, addr)
+        if not found:
+            problems.append("a window's tabs are not known yet")
+            continue
+        b, w = found
+        if w.get("webApp"):
+            continue
+        tabs = list(w["tabs"])
+        picked = set()
+        for it in its:
+            i = it.get("index")
+            if not (isinstance(i, int) and 0 <= i < len(tabs) and i not in picked and tabs[i]["url"] == it.get("url")):
+                i = next((k for k, t in enumerate(tabs) if t["url"] == it.get("url") and k not in picked), None)
+            if i is not None and not tabs[i].get("pinned"):
+                picked.add(i)
+        if not picked:
+            continue
+        if not focus_address(addr):
+            problems.append("could not focus a window")
+            continue
+        for i in sorted(picked, reverse=True):
+            if norm_addr(hypr_active().get("address")) != addr:
+                problems.append("focus moved to another window, stopped")
+                break
+            if not switch_tab(tabs, i, b["family"]):
+                problems.append("a tab was not where expected (the browser may not have saved recent changes), stopped")
+                break
+            wtype("-M", "ctrl", "-k", "w", "-m", "ctrl")
+            time.sleep(0.25)
+            tabs.pop(i)
+            closed += 1
+            if not tabs:
+                break
+    return {"ok": not problems, "closed": closed, "problems": problems}
+
+
+def open_tabs_in(b, address, urls):
+    """Open urls as new tabs in an open window of browser entry b. The window is
+    focused first: a running browser opens command-line URLs in its most
+    recently active window. Returns an error string or None."""
+    info = browser_meta().get(b["key"])
+    exe = find_exe(info["exes"]) if info else None
+    if not exe:
+        return f"{b.get('name', b['key'])} is not installed"
+    if not focus_address(address):
+        return "Could not focus the target window"
+    time.sleep(0.15)
+    cmd = [exe]
+    if info["family"] == "chromium":
+        if b.get("profile"):
+            cmd.append(f"--profile-directory={b['profile']}")
+        cmd += urls
+    else:
+        if b.get("profile") and os.path.isdir(b["profile"]):
+            cmd += ["--profile", b["profile"]]
+        for u in urls:
+            cmd += ["--new-tab", u]
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return None
+
+
+def profile_tab_total(state, b):
+    for x in state["browsers"]:
+        if x["key"] == b["key"] and x.get("profile") == b.get("profile"):
+            return sum(len(w["tabs"]) for w in x["windows"] if not w.get("webApp"))
+    return 0
+
+
+def move_tabs(src, dst, keep=10):
+    """Move every tab of window src into window dst, then close src.
+
+    Tabs are reopened by URL in the target (page history is not carried
+    over). A snapshot is saved first so the original window can be restored,
+    and src is only closed once the target browser has recorded the new tabs.
+    """
+    state = live()
+    s, d = find_window(state, src), find_window(state, dst)
+    if not s or not d:
+        return {"ok": False, "reason": "The windows' tabs are not known yet; try again in a few seconds"}
+    if norm_addr(src) == norm_addr(dst):
+        return {"ok": False, "reason": "Choose a different window"}
+    if s[1].get("webApp") or d[1].get("webApp"):
+        return {"ok": False, "reason": "Web app windows cannot be merged"}
+    family = browser_meta()[d[0]["key"]]["family"]
+    urls = [t["url"] for t in s[1]["tabs"] if openable(t["url"], family)]
+    skipped = len(s[1]["tabs"]) - len(urls)
+    if not urls:
+        return {"ok": False, "reason": "That window has no tabs that can be moved"}
+
+    save(name="Before moving “" + s[1]["title"][:60] + "”", auto=True, keep=keep)
+    before = profile_tab_total(state, d[0])
+    err = open_tabs_in(d[0], dst, urls)
+    if err:
+        return {"ok": False, "reason": err}
+
+    # Firefox writes its session file every 15 s, Chromium within seconds.
+    deadline = time.time() + 25
+    confirmed = False
+    while time.time() < deadline:
+        time.sleep(1)
+        if profile_tab_total(live(), d[0]) >= before + len(urls):
+            confirmed = True
+            break
+    if confirmed:
+        close_window(src)
+    return {"ok": True, "moved": len(urls), "skipped": skipped, "closedSource": confirmed}
+
+
+# --------------------------------------------------------------------------
+# Sharing: export, LocalSend, Gmail, USB, clipboard; import
+# --------------------------------------------------------------------------
+
+EXPORT_DIR = os.path.join(DATA_DIR, "exports")
+EXPORT_SUFFIX = ".browser-session.json"
+EXPORT_KIND = "omarchy-browser-session"
+IMPORT_MAX_BYTES = 5 * 1024 * 1024
+
+
+def portable_browsers(browsers):
+    """Session windows without machine-specific fields (profile, addresses)."""
+    out = []
+    for b in browsers or []:
+        if not isinstance(b, dict):
+            continue
+        windows = []
+        for w in b.get("windows") or []:
+            if not isinstance(w, dict):
+                continue
+            tabs = []
+            for t in w.get("tabs") or []:
+                if isinstance(t, dict) and isinstance(t.get("url"), str) and t["url"]:
+                    tabs.append({"url": t["url"][:8192], "title": str(t.get("title") or t["url"])[:500],
+                                 "pinned": bool(t.get("pinned"))})
+            if not tabs:
+                continue
+            sel = w.get("selected") if isinstance(w.get("selected"), int) else 0
+            win = {"tabs": tabs, "selected": max(0, min(sel, len(tabs) - 1))}
+            if w.get("webApp"):
+                win["webApp"] = True
+                win["appName"] = str(w.get("appName") or "")[:300]
+            windows.append(win)
+        if windows:
+            key = str(b.get("key") or "chromium")
+            meta = browser_meta()
+            out.append({"key": key if key in meta else "chromium",
+                        "name": str(b.get("name") or key)[:60],
+                        "family": meta.get(key, meta["chromium"])["family"],
+                        "profile": "", "profileLabel": "",
+                        "windows": windows})
+    return out
+
+
+def slug(s):
+    return re.sub(r"[^A-Za-z0-9]+", "-", s or "").strip("-")[:40] or "session"
+
+
+def export_session(sid):
+    """Write <name>-<id>.browser-session.json (importable) and .html (a page of
+    links, readable anywhere) to the exports folder."""
+    doc = load_session(sid)
+    os.makedirs(EXPORT_DIR, mode=0o700, exist_ok=True)
+    # Exports can hold sign-in tokens in URLs; keep them only as long as a
+    # transfer could still need them.
+    for old in glob.glob(os.path.join(EXPORT_DIR, "*")):
+        try:
+            if time.time() - os.path.getmtime(old) > 86400:
+                os.remove(old)
+        except OSError:
+            pass
+    base =os.path.join(EXPORT_DIR, f"{slug(doc.get('name'))}-{doc['id']}")
+    out = {
+        "kind": EXPORT_KIND, "version": SCHEMA_VERSION, "id": doc["id"],
+        "name": doc.get("name") or doc["id"], "savedAt": doc.get("savedAt", ""),
+        "browsers": portable_browsers(doc.get("browsers")),
+    }
+    paths = {"json": base + EXPORT_SUFFIX, "html": base + ".html"}
+    for kind, path in paths.items():
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            if kind == "json":
+                json.dump(out, f, indent=1)
+            else:
+                f.write(session_html(out))
+    return out, paths
+
+
+def session_html(doc):
+    e = html.escape
+    parts = ["<!doctype html><meta charset=utf-8>",
+             f"<title>{e(doc['name'])}</title>",
+             "<style>body{font:15px/1.5 system-ui,sans-serif;max-width:860px;margin:2em auto;padding:0 1em}"
+             "h2{font-size:1em;margin-top:1.6em}li{margin:.2em 0}small{color:#777}</style>",
+             f"<h1>{e(doc['name'])}</h1><p><small>Saved {e(doc['savedAt'])}</small></p>"]
+    n = 0
+    for b in doc["browsers"]:
+        for w in b["windows"]:
+            n += 1
+            label = "Web app" if w.get("webApp") else f"Window {n}"
+            parts.append(f"<h2>{e(label)} · {e(b['name'])} · {len(w['tabs'])} tabs</h2><ol>")
+            for t in w["tabs"]:
+                parts.append(f'<li><a href="{e(t["url"])}">{e(t["title"])}</a><br><small>{e(t["url"])}</small></li>')
+            parts.append("</ol>")
+    return "\n".join(parts) + "\n"
+
+
+def session_text(doc, limit=None):
+    lines = [f"{doc['name']} (saved {doc.get('savedAt', '')[:16].replace('T', ' ')})", ""]
+    n = 0
+    total = sum(len(w["tabs"]) for b in doc["browsers"] for w in b["windows"])
+    shown = 0
+    for b in doc["browsers"]:
+        for w in b["windows"]:
+            n += 1
+            lines.append(("Web app" if w.get("webApp") else f"Window {n}") + f" · {b['name']} · {len(w['tabs'])} tabs")
+            for t in w["tabs"]:
+                entry = [f"- {t['title']}", f"  {t['url']}"]
+                if limit and len("\n".join(lines + entry)) > limit:
+                    lines += ["", f"… and {total - shown} more tabs"]
+                    return "\n".join(lines)
+                lines += entry
+                shown += 1
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def usb_drives():
+    """Removable / USB filesystems: [{device, label, mountpoint, size}]."""
+    try:
+        out = subprocess.run(["lsblk", "-J", "-o", "PATH,TYPE,RM,HOTPLUG,TRAN,LABEL,MOUNTPOINT,FSTYPE,SIZE,MODEL"],
+                             capture_output=True, text=True, timeout=5).stdout
+        devices = json.loads(out).get("blockdevices", [])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    drives = []
+
+    def walk(dev, removable, model):
+        removable = removable or dev.get("tran") == "usb" or bool(dev.get("rm")) or bool(dev.get("hotplug"))
+        model = model or (dev.get("model") or "").strip()
+        children = dev.get("children") or []
+        if removable and dev.get("fstype") and dev.get("fstype") not in ("swap", "crypto_LUKS", "LVM2_member") \
+                and dev.get("type") in ("part", "disk") and not children:
+            drives.append({"device": dev["path"], "label": dev.get("label") or model or os.path.basename(dev["path"]),
+                           "mountpoint": dev.get("mountpoint") or "", "size": dev.get("size") or ""})
+        for c in children:
+            walk(c, removable, model)
+
+    for d in devices:
+        walk(d, False, "")
+    return drives
+
+
+def localsend_cli():
+    return shutil.which("localsend-cli")
+
+
+def localsend_app():
+    return shutil.which("localsend") or shutil.which("localsend_app")
+
+
+def focus_class(cls, timeout=6):
+    """Focus the first window of a class once it appears."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for c in hypr_clients():
+            if c.get("class") == cls:
+                focus_address(c["address"])
+                return True
+        time.sleep(0.3)
+    return False
+
+
+def share_targets():
+    return {"localsend": bool(localsend_app() or localsend_cli()), "usb": usb_drives(),
+            "clipboard": bool(shutil.which("wl-copy"))}
+
+
+def free_port(start=53317):
+    for port in range(start, start + 20):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("0.0.0.0", port))
+                return port
+            except OSError:
+                continue
+    return start
+
+
+def detached(cmd):
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def share(sid, via, device=None):
+    doc, paths = export_session(sid)
+    if via == "localsend":
+        app = localsend_app()
+        if app:
+            # The LocalSend app opens its Send page with these files selected;
+            # if it is already running, the files go to that window.
+            detached([app, paths["json"], paths["html"]])
+            focus_class("org.localsend.localsend_app")
+            return {"via": via, "files": paths}
+        cli = localsend_cli()
+        if not cli:
+            raise SystemExit("LocalSend is not installed")
+        # The LocalSend app may already hold the default port; discovery still
+        # works on another one.
+        cmd = " ".join(shlex.quote(x) for x in
+                       [cli, "--port", str(free_port()), "-f", paths["json"], "-f", paths["html"]])
+        launcher = shutil.which("omarchy-launch-floating-terminal-with-presentation")
+        detached([launcher, cmd] if launcher else ["xdg-terminal-exec", "-e", "bash", "-c", cmd])
+        return {"via": via, "files": paths}
+    if via == "gmail":
+        subject = f"Browser session: {doc['name']}"
+        # Gmail rejects very long compose links; long sessions are cut short.
+        url = ("https://mail.google.com/mail/?view=cm&fs=1&su=" + quote(subject)
+               + "&body=" + quote(session_text(doc, limit=5000)))
+        launcher = shutil.which("omarchy-launch-webapp")
+        detached([launcher, url] if launcher else ["xdg-open", url])
+        return {"via": via, "files": paths}
+    if via == "clipboard":
+        subprocess.run(["wl-copy"], input=session_text(doc), text=True, timeout=5, check=True)
+        return {"via": via}
+    if via == "usb":
+        drive = next((d for d in usb_drives() if d["device"] == device), None)
+        if not drive:
+            raise SystemExit("That USB drive is no longer connected")
+        mountpoint = drive["mountpoint"]
+        if not mountpoint:
+            r = subprocess.run(["udisksctl", "mount", "-b", drive["device"], "--no-user-interaction"],
+                               capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                raise SystemExit("Could not mount the USB drive: " + (r.stderr.strip() or r.stdout.strip()))
+            drive = next((d for d in usb_drives() if d["device"] == device), drive)
+            mountpoint = drive["mountpoint"]
+        if not mountpoint:
+            raise SystemExit("Could not mount the USB drive")
+        dest = os.path.join(mountpoint, "Browser Sessions")
+        os.makedirs(dest, exist_ok=True)
+        copied = []
+        for path in paths.values():
+            target = os.path.join(dest, os.path.basename(path))
+            shutil.copyfile(path, target)
+            copied.append(target)
+        os.sync()
+        return {"via": via, "label": drive["label"], "folder": dest, "files": copied}
+    raise SystemExit(f"unknown share method: {via}")
+
+
+def read_import(path):
+    """Parse a shared session file; returns (doc, browsers) or raises ValueError."""
+    if os.path.getsize(path) > IMPORT_MAX_BYTES:
+        raise ValueError("file is too large")
+    with open(path) as f:
+        doc = json.load(f)
+    if not isinstance(doc, dict) or not isinstance(doc.get("browsers"), list):
+        raise ValueError("not a browser session file")
+    browsers = portable_browsers(doc["browsers"])
+    if not browsers:
+        raise ValueError("the session has no tabs")
+    return doc, browsers
+
+
+def import_origin(doc, browsers):
+    urls = [(b["key"], t["url"]) for b in browsers for w in b["windows"] for t in w["tabs"]]
+    return str(doc.get("id", ""))[:40] + ":" + hashlib.sha256(json.dumps(urls).encode()).hexdigest()[:16]
+
+
+def import_dirs():
+    dirs = [(os.path.join(HOME, "Downloads"), "Downloads")]
+    for d in usb_drives():
+        if d["mountpoint"]:
+            dirs.append((d["mountpoint"], d["label"]))
+            dirs.append((os.path.join(d["mountpoint"], "Browser Sessions"), d["label"]))
+    return dirs
+
+
+def importable():
+    """Shared session files in Downloads (where LocalSend saves) and on USB drives."""
+    known = set()
+    for s in list_sessions():
+        known.add(s["id"])
+        if s.get("importedFrom"):
+            known.add(s["importedFrom"])
+    out, seen = [], set()
+    for folder, source in import_dirs():
+        for path in glob.glob(os.path.join(folder, "*" + EXPORT_SUFFIX)):
+            real = os.path.realpath(path)
+            if real in seen:
+                continue
+            seen.add(real)
+            try:
+                doc, browsers = read_import(path)
+            except (OSError, ValueError):
+                continue
+            windows = [w for b in browsers for w in b["windows"]]
+            out.append({
+                "path": path, "file": os.path.basename(path), "source": source,
+                "name": str(doc.get("name") or os.path.basename(path))[:120],
+                "savedAt": str(doc.get("savedAt") or ""),
+                "windowCount": len(windows),
+                "tabCount": sum(len(w["tabs"]) for w in windows if not w.get("webApp")),
+                "imported": str(doc.get("id", "")) in known or import_origin(doc, browsers) in known,
+                "mtime": os.path.getmtime(path),
+            })
+    out.sort(key=lambda x: x["mtime"], reverse=True)
+    return out
+
+
+def import_session(path):
+    try:
+        src, browsers = read_import(path)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"Cannot import {os.path.basename(path)}: {e}")
+    now = datetime.now(timezone.utc).astimezone()
+    while True:
+        sid = now.strftime("%Y%m%d-%H%M%S")
+        if not os.path.exists(session_path(sid)):
+            break
+        now = now.fromtimestamp(now.timestamp() + 1, now.tzinfo)
+    doc = {
+        "version": SCHEMA_VERSION, "id": sid,
+        "name": str(src.get("name") or "Imported session")[:120],
+        "savedAt": str(src.get("savedAt") or now.isoformat(timespec="seconds")),
+        "importedAt": now.isoformat(timespec="seconds"),
+        "importedFrom": import_origin(src, browsers),
+        "auto": False, "browsers": browsers,
+    }
+    doc["fingerprint"] = fingerprint(doc)
+    write_session(doc)
+    return {"imported": sid, "name": doc["name"]}
 
 
 def openable(url, family):
@@ -796,7 +1278,32 @@ def web_app_launch_url(app_name, current_url):
     return f"{scheme or 'https'}://{host}{path}"
 
 
-def restore(sid, window_index=None, browser_override=None, dry_run=False):
+def installed_alternative(key):
+    """Another installed browser for a session from a machine with different
+    browsers: the same family first."""
+    meta = browser_meta()
+    family = meta.get(key, meta["chromium"])["family"]
+    for k in sorted(meta, key=lambda k: meta[k]["family"] != family):
+        if k != key and find_exe(meta[k]["exes"]):
+            return k
+    return None
+
+
+def restore_into(windows, address):
+    target = find_window(live(), address)
+    if not target or target[1].get("webApp"):
+        return {"windowsOpened": 0, "tabsSkipped": 0, "errors": ["The target window's tabs are not known yet; try again in a few seconds"]}
+    family = browser_meta()[target[0]["key"]]["family"]
+    tabs = [t for _b, w in windows if not w.get("webApp") for t in w["tabs"]]
+    urls = [t["url"] for t in tabs if openable(t["url"], family)]
+    if not urls:
+        return {"windowsOpened": 0, "tabsSkipped": len(tabs), "errors": ["Nothing to open"]}
+    err = open_tabs_in(target[0], address, urls)
+    return {"windowsOpened": 0, "tabsOpened": 0 if err else len(urls),
+            "tabsSkipped": len(tabs) - len(urls), "errors": [err] if err else []}
+
+
+def restore(sid, window_index=None, browser_override=None, dry_run=False, into=None):
     doc = load_session(sid)
     meta = browser_meta()
     windows = [(b, w) for b in doc["browsers"] for w in b["windows"]]
@@ -804,12 +1311,19 @@ def restore(sid, window_index=None, browser_override=None, dry_run=False):
         if not 0 <= window_index < len(windows):
             raise SystemExit(f"window {window_index} not in session")
         windows = [windows[window_index]]
+    if into:
+        return restore_into(windows, into)
 
     opened, skipped, errors, commands = 0, 0, [], []
     for b, w in windows:
         key = browser_override or b["key"]
         info = meta.get(key)
         exe = find_exe(info["exes"]) if info else None
+        if not exe and not browser_override:
+            alt = installed_alternative(key)
+            if alt:
+                key, info = alt, meta[alt]
+                exe = find_exe(info["exes"])
         if not exe:
             errors.append(f"{info['name'] if info else key} is not installed")
             continue
@@ -875,6 +1389,21 @@ def main():
     p.add_argument("--window", type=int)
     p.add_argument("--browser")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--into")
+    p = sub.add_parser("close-tabs")
+    p.add_argument("items")
+    p = sub.add_parser("move-tabs")
+    p.add_argument("src")
+    p.add_argument("dst")
+    p.add_argument("--keep", type=int, default=10)
+    p = sub.add_parser("share")
+    p.add_argument("id")
+    p.add_argument("--via", required=True, choices=["localsend", "gmail", "usb", "clipboard"])
+    p.add_argument("--device")
+    sub.add_parser("share-targets")
+    sub.add_parser("importable")
+    p = sub.add_parser("import")
+    p.add_argument("path")
     p = sub.add_parser("delete")
     p.add_argument("id")
     p = sub.add_parser("rename")
@@ -897,7 +1426,19 @@ def main():
     elif a.cmd == "save":
         out = save(a.name, a.auto, a.keep)
     elif a.cmd == "restore":
-        out = restore(a.id, a.window, a.browser, a.dry_run)
+        out = restore(a.id, a.window, a.browser, a.dry_run, a.into)
+    elif a.cmd == "close-tabs":
+        out = close_tabs(json.loads(a.items))
+    elif a.cmd == "move-tabs":
+        out = move_tabs(a.src, a.dst, a.keep)
+    elif a.cmd == "share":
+        out = share(a.id, a.via, a.device)
+    elif a.cmd == "share-targets":
+        out = share_targets()
+    elif a.cmd == "importable":
+        out = importable()
+    elif a.cmd == "import":
+        out = import_session(a.path)
     elif a.cmd == "delete":
         os.remove(session_path(a.id))
         out = {"deleted": a.id}

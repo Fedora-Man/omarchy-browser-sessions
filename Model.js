@@ -76,3 +76,44 @@ function absoluteTime(iso) {
 function shellQuote(s) {
   return "'" + String(s).replace(/'/g, "'\\''") + "'"
 }
+
+// Key for spotting duplicate tabs: the same page regardless of http/https,
+// "www.", a trailing slash or the #fragment. Internal pages (new tab,
+// about:blank) are never duplicates.
+function dupKey(url) {
+  var u = String(url || "")
+  if (!/^(https?|file|ftp):/i.test(u)) return ""
+  u = u.replace(/#.*$/, "")
+  var m = u.match(/^([a-z]+):\/\/([^\/?]*)(.*)$/i)
+  if (!m) return u
+  var host = m[2].toLowerCase().replace(/^www\./, "")
+  var rest = m[3].replace(/\/+(\?|$)/, "$1")
+  return (m[1].toLowerCase() === "file" ? "file" : "web") + "://" + host + rest
+}
+
+// The site a URL belongs to, for grouping tabs: the registrable domain
+// ("mail.google.com" -> "google.com", "www.service.gov.uk" ->
+// "service.gov.uk"); IP addresses and single-label hosts stay whole.
+var SECOND_LEVEL = ["co", "com", "org", "net", "gov", "edu", "ac", "gob", "mil", "ne", "or", "go", "nic"]
+
+function siteOf(url) {
+  var m = String(url || "").match(/^(https?|ftp):\/\/([^\/?#:]+)/i)
+  if (!m) return ""
+  var host = m[2].toLowerCase().replace(/^www\./, "")
+  if (/^[\d.]+$/.test(host) || host.indexOf(".") === -1) return host
+  var parts = host.split(".")
+  var n = parts.length >= 3 && parts[parts.length - 1].length === 2
+      && SECOND_LEVEL.indexOf(parts[parts.length - 2]) !== -1 ? 3 : 2
+  return parts.slice(-n).join(".")
+}
+
+// Omarchy gives each monitor its own block of ten Hyprland workspaces (the
+// first monitor 1-10, the next 11-20, ...) and the bar labels every block
+// 1-10. Show the bar's number: Hyprland workspace 16 is "6 · monitor 2".
+function workspaceLabel(name) {
+  var s = String(name || "")
+  if (!/^\d+$/.test(s)) return "Workspace " + s
+  var id = parseInt(s, 10)
+  if (id <= 10) return "Workspace " + id
+  return "Workspace " + ((id - 1) % 10 + 1) + " · monitor " + (Math.floor((id - 1) / 10) + 1)
+}

@@ -71,6 +71,7 @@ Item {
       var web = !b && Model.isWebApp(cls)
       if (!b && !web) continue
       var disk = diskByAddress[Model.normAddress(t.address)]
+      var shown = disk && disk.tabs && disk.tabs.length ? disk.tabs[Math.min(disk.selected || 0, disk.tabs.length - 1)] : null
       out.push({
         toplevel: t,
         key: b ? b.key : "webapp",
@@ -81,7 +82,10 @@ Item {
         title: web ? String(t.title || "") : Model.stripBrowserSuffix(t.title),
         workspace: t.workspace ? String(t.workspace.name) : "",
         address: String(t.address || ""),
-        tabCount: disk ? disk.tabCount : -1
+        tabCount: disk ? disk.tabCount : -1,
+        activated: !!t.activated,
+        // The page on screen, from the session file (a few seconds behind).
+        url: shown ? String(shown.url || "") : ""
       })
     }
     out.sort(function(a, b) {
@@ -280,6 +284,41 @@ Item {
 
   function deleteSession(id) { runAction("delete", ["delete", String(id)]) }
 
+  // Open a saved session's tabs (or one window's) as new tabs in an open window.
+  function restoreInto(id, windowIndex, address) {
+    var args = ["restore", String(id), "--into", String(address)]
+    if (windowIndex !== undefined && windowIndex !== null && windowIndex >= 0) args.push("--window", String(windowIndex))
+    runAction("restoreInto", args)
+  }
+
+  // Move every tab of one window into another, then close the first.
+  function moveTabs(srcAddress, dstAddress) {
+    runAction("move", ["move-tabs", String(srcAddress), String(dstAddress), "--keep", String(autosaveKeep)])
+  }
+
+  // Close tabs: [{address, url, index}] (duplicates).
+  function closeTabs(items) {
+    if (!items || items.length === 0) return
+    runAction("closeTabs", ["close-tabs", JSON.stringify(items)])
+  }
+
+  // ----- sharing -----
+  property var shareTargets: ({ localsend: false, usb: [], clipboard: false })
+  property var importCandidates: []
+  property bool importScanning: importProcess.running
+
+  function loadShareTargets() { if (!targetsProcess.running) targetsProcess.running = true }
+  function loadImportable() { if (!importProcess.running) importProcess.running = true }
+
+  // via: "localsend" | "gmail" | "usb" | "clipboard"
+  function shareSession(id, via, device) {
+    var args = ["share", String(id), "--via", via]
+    if (device) args.push("--device", String(device))
+    runAction("share", args)
+  }
+
+  function importSession(path) { runAction("import", ["import", String(path)]) }
+
   // Focus a window and switch to one of its tabs (see goto-tab in the helper).
   function gotoTab(address, url, title) {
     if (!address) return
@@ -323,12 +362,21 @@ Item {
     messageTimer.restart()
   }
 
+  // For actions that run after the window has closed.
+  function notify(title, body) {
+    Quickshell.execDetached(["notify-send", "-a", "Browser Sessions", "-i", "web-browser", title, body || ""])
+  }
+
   function handleActionResult(kind, exitCode, out, err) {
     busyAction = ""
     var data = null
     try { data = JSON.parse(out) } catch (e) { data = null }
+    var errText = String(err || "").trim().split("\n").pop()
     if (exitCode !== 0 || !data) {
-      if (kind === "goto") Quickshell.execDetached(["notify-send", "-a", "Browser Sessions", "Could not switch tab", String(err || "").trim().split("\n").pop()])
+      if (kind === "goto") notify("Could not switch tab", errText)
+      else if (kind === "closeTabs") notify("Could not close tabs", errText)
+      else if (kind === "move") notify("Could not move tabs", errText)
+      else if (kind === "restoreInto") notify("Could not open tabs", errText)
       else if (kind !== "autosave") setMessage(String(err || "").trim().split("\n").pop() || (kind + " failed"), true)
       else console.warn("[browser-sessions] autosave failed: " + err)
     } else if (kind === "save") {
@@ -342,6 +390,28 @@ Item {
       // The window has closed by now, so say it on the desktop.
       if (!data.ok) Quickshell.execDetached(["notify-send", "-a", "Browser Sessions", "-i", "web-browser",
                                              "Could not switch tab", data.reason || "Unknown error"])
+    } else if (kind === "closeTabs") {
+      var msg = Model.plural(data.closed, "duplicate tab") + " closed"
+      if (data.problems && data.problems.length) notify(msg, data.problems.join("; "))
+      else notify(msg, "")
+      laterRefresh.restart()
+    } else if (kind === "move") {
+      if (!data.ok) notify("Could not move tabs", data.reason)
+      else notify(Model.plural(data.moved, "tab") + " moved",
+                  data.closedSource ? "The original window was closed. It can be reopened from the grayed card or the saved sessions."
+                                    : "The original window was left open because the browser has not confirmed the new tabs yet.")
+      laterRefresh.restart()
+    } else if (kind === "restoreInto") {
+      if (data.errors && data.errors.length) notify("Could not open tabs", data.errors.join("; "))
+      else notify(Model.plural(data.tabsOpened, "tab") + " opened", data.tabsSkipped > 0 ? data.tabsSkipped + " internal pages skipped" : "")
+    } else if (kind === "share") {
+      if (data.via === "localsend") setMessage("LocalSend is open with the session: choose a nearby device", false)
+      else if (data.via === "gmail") setMessage("Gmail is open with the session's links", false)
+      else if (data.via === "clipboard") setMessage("Links copied to the clipboard", false)
+      else if (data.via === "usb") setMessage("Copied to " + data.label + " in “Browser Sessions”", false)
+    } else if (kind === "import") {
+      setMessage("Imported “" + data.name + "”", false)
+      loadImportable()
     } else if (kind === "delete") {
       setMessage("Session deleted", false)
     } else if (kind === "rename") {
@@ -381,6 +451,33 @@ Item {
     stderr: StdioCollector { id: actionErr; waitForEnd: true }
     onExited: function(exitCode) {
       root.handleActionResult(root._currentAction, exitCode, String(actionOut.text || ""), String(actionErr.text || ""))
+    }
+  }
+
+  // Session files are written a few seconds behind the browser.
+  Timer {
+    id: laterRefresh
+    interval: 4000
+    onTriggered: root.refresh()
+  }
+
+  Process {
+    id: targetsProcess
+    command: ["python3", root.helper, "share-targets"]
+    stdout: StdioCollector { id: targetsOut; waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) return
+      try { root.shareTargets = JSON.parse(targetsOut.text) } catch (e) {}
+    }
+  }
+
+  Process {
+    id: importProcess
+    command: ["python3", root.helper, "importable"]
+    stdout: StdioCollector { id: importOut; waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) return
+      try { root.importCandidates = JSON.parse(importOut.text) } catch (e) {}
     }
   }
 
