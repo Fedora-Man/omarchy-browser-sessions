@@ -59,7 +59,8 @@ their own group, saved with sessions, and restored as web apps.
 - **Saved sessions** live in a drawer (**Sessions** or `Ctrl+L`): name, age,
   tab, window and web app counts, browsers and most visited sites.
 - **Restore** a whole session or a single window. Restores above a tab
-  threshold ask first.
+  threshold ask first (each web app counts as a tab). One restore opens at
+  most 60 windows and 2000 tabs; shared sessions above that are not imported.
 - **Autosave** on a timer, skipped when nothing changed, keeping the newest N.
 - Rename and delete sessions.
 

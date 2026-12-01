@@ -2106,12 +2106,18 @@ Item {
 
         Button {
           readonly property string key: "restore:" + srow.sid
-          text: root.pendingConfirm === key ? "Open " + Model.plural(srow.session.tabCount || 0, "tab") + "?" : "Restore"
+          // Web app windows count too: each one opens a browser process.
+          readonly property int openCount: srow.session.openCount !== undefined
+              ? srow.session.openCount : (srow.session.tabCount || 0) + (srow.session.webAppCount || 0)
+          text: root.pendingConfirm === key
+              ? "Open " + Model.plural(srow.session.tabCount || 0, "tab")
+                + ((srow.session.webAppCount || 0) > 0 ? ", " + Model.plural(srow.session.webAppCount, "web app") : "") + "?"
+              : "Restore"
           iconText: "󰑓"
           foreground: root.foreground
           bordered: true
           active: root.pendingConfirm === key
-          onClicked: root.confirmOrRun(key, (srow.session.tabCount || 0) > root.svc.confirmTabThreshold,
+          onClicked: root.confirmOrRun(key, openCount > root.svc.confirmTabThreshold,
               function() { root.svc.restoreSession(srow.sid, -1) })
         }
         Button {

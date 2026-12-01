@@ -618,6 +618,8 @@ def summarize(doc, path):
         "windowCount": len(windows) - len(web_apps),
         "webAppCount": len(web_apps),
         "tabCount": len(tabs),
+        # Tabs plus web app windows: what a full restore opens.
+        "openCount": len(tabs) + len(web_apps),
         "pinnedCount": sum(1 for t in tabs if t.get("pinned")),
         "topDomains": [d for d, _n in domains.most_common(4)],
         "sizeBytes": os.path.getsize(path),
@@ -940,6 +942,18 @@ EXPORT_DIR = os.path.join(DATA_DIR, "exports")
 EXPORT_SUFFIX = ".browser-session.json"
 EXPORT_KIND = "omarchy-browser-session"
 IMPORT_MAX_BYTES = 5 * 1024 * 1024
+# Hard limits on what one restore may open (each window, web apps included, is
+# a browser process). Imports above them are refused.
+RESTORE_MAX_WINDOWS = 60
+RESTORE_MAX_TABS = 2000
+
+
+def restore_limit_error(windows, tabs):
+    if windows > RESTORE_MAX_WINDOWS:
+        return f"it has {windows} windows; at most {RESTORE_MAX_WINDOWS} can be restored at once"
+    if tabs > RESTORE_MAX_TABS:
+        return f"it has {tabs} tabs; at most {RESTORE_MAX_TABS} can be restored at once"
+    return None
 
 
 def portable_browsers(browsers):
@@ -1184,6 +1198,10 @@ def read_import(path):
     browsers = portable_browsers(doc["browsers"])
     if not browsers:
         raise ValueError("the session has no tabs")
+    windows = [w for b in browsers for w in b["windows"]]
+    err = restore_limit_error(len(windows), sum(len(w["tabs"]) for w in windows))
+    if err:
+        raise ValueError(err)
     return doc, browsers
 
 
@@ -1298,6 +1316,9 @@ def restore_into(windows, address):
     urls = [t["url"] for t in tabs if openable(t["url"], family)]
     if not urls:
         return {"windowsOpened": 0, "tabsSkipped": len(tabs), "errors": ["Nothing to open"]}
+    if len(urls) > RESTORE_MAX_TABS:
+        return {"windowsOpened": 0, "tabsSkipped": 0,
+                "errors": [f"Too many tabs: at most {RESTORE_MAX_TABS} can be opened at once"]}
     err = open_tabs_in(target[0], address, urls)
     return {"windowsOpened": 0, "tabsOpened": 0 if err else len(urls),
             "tabsSkipped": len(tabs) - len(urls), "errors": [err] if err else []}
@@ -1313,6 +1334,9 @@ def restore(sid, window_index=None, browser_override=None, dry_run=False, into=N
         windows = [windows[window_index]]
     if into:
         return restore_into(windows, into)
+    err = restore_limit_error(len(windows), sum(len(w["tabs"]) for _b, w in windows))
+    if err:
+        return {"windowsOpened": 0, "tabsSkipped": 0, "errors": ["Session not restored: " + err]}
 
     opened, skipped, errors, commands = 0, 0, [], []
     for b, w in windows:
