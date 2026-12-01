@@ -1,8 +1,9 @@
 # Browser Sessions for Omarchy
 
-A bar widget that shows every open browser window with a live preview and tab
-counts, and saves, autosaves and restores browser sessions. Clicking the bar
-icon opens a centered Browser Sessions window (Esc or click outside to close).
+A bar widget for every open browser window: live previews, tab counts, tab
+search, duplicate cleanup, and sessions you can save, autosave, restore and
+share. Click the bar icon to open the Browser Sessions window (Esc or a click
+outside closes it).
 
 Works with Firefox, Chromium, Brave, Google Chrome, Vivaldi, Microsoft Edge,
 LibreWolf and Zen. Omarchy web apps (Chromium `--app` windows) are listed in
@@ -10,46 +11,95 @@ their own group, saved with sessions, and restored as web apps.
 
 ## Features
 
-- **Open windows**: live preview of each browser window (including windows on
-  other workspaces) with the address of the page it shows, page title,
-  workspace and tab count. Click to focus.
-- **Tab counts** per window and per browser.
-- **Tab search** across every open window: just start typing. Matches title
-  and URL; Up/Down to choose, Enter (or click) focuses the window and switches
-  to that tab.
-- **Duplicate tabs**: the **Duplicates** button (`Ctrl+Shift+D`) lists pages
-  open more than once, across all windows or within the same window, or with
-  **Same site**, every site with several tabs (grouped by domain, so
-  mail.google.com and docs.google.com are one site). Go to any tab, close the
-  extra copies of a page (one copy is kept: a pinned one, else the one on
-  screen), or close all of a site's tabs. Pinned tabs are never closed.
-- **Move tabs between windows**: hover a window and choose **Move tabs to…**,
-  then click the target window. Its tabs reopen there and the original window
-  closes once the browser has recorded them (a snapshot is saved first, so the
-  original can be restored).
-- **Open a saved session in an open window**: the arrow button on a session (or
-  on one of its windows) adds its tabs to the window you click, instead of
-  opening new windows.
+### See your windows
+
+- **Live previews** of every browser window, including windows on other
+  workspaces and monitors, grouped by browser with web apps last. Each card
+  shows the page address, a tab count badge, the page title and the workspace,
+  numbered the way the bar numbers it (a second monitor's workspace reads
+  "Workspace 6 · monitor 2"). The window that was last active is marked.
+- **Hover** a preview to see it larger, with its full address.
+- **Click** a window to focus it.
 - **Closed windows** stay in the grid, grayed, with their last picture, as long
-  as a saved session holds them. Click one to restore it from that session;
-  hover for a dismiss button. `reopenClosed` over IPC reopens the most recent.
-- **Saved sessions** with name, save time, browsers, window and tab counts,
-  pinned tabs and most visited sites, in a drawer opened with the **Sessions**
-  button (or `Ctrl+L`), so the window grid uses the full width.
-- **Save** all open browser windows (button, `Ctrl+S` in the window, middle-click the
-  bar icon, or `omarchy-shell fedoraman.browser-sessions save`).
-- **Restore** a whole session or a single window. Restores above a tab threshold
-  ask for confirmation.
-- **Share** a session: **LocalSend** (opens the LocalSend app with the
-  session file and a page of links, to send to a nearby device), **Gmail** (a
-  new message listing the links), a **USB drive** (copied to a "Browser
-  Sessions" folder; the drive is mounted if needed), or **Copy links**.
-- **Import** a shared session: **Import a shared session…** in the Sessions
-  drawer lists `*.browser-session.json` files in Downloads (where LocalSend
-  saves) and on USB drives. Sessions from a computer with other browsers open
-  in an installed one.
+  as a saved session holds them. Click one to reopen it from that session, or
+  hover for a button to dismiss it.
+
+### Find and clean up tabs
+
+- **Tab search** across every open window: just start typing. It matches titles
+  and addresses; Up/Down choose, Enter (or a click) focuses the window and
+  switches to that tab.
+- **Duplicates** (`Ctrl+Shift+D`) lists:
+  - **All windows**: the same page open more than once anywhere,
+  - **Same window**: the same page open twice in one window,
+  - **Same site**: every site with several tabs, grouped by domain
+    (`mail.google.com` and `docs.google.com` are one site).
+
+  Go to any tab, close the extra copies of a page or of all pages (one copy is
+  kept: a pinned one, else the one on screen), or close all of a site's tabs.
+  Pinned tabs are never closed.
+
+### Rearrange windows
+
+- **Move tabs to…**: hover a window, choose **Move tabs to…**, then click the
+  target window. The tabs reopen there, and the original window closes once
+  the browser has recorded them. A snapshot is saved first, so the original
+  can be restored.
+- **Open in a window**: the arrow button on a saved session (or on one of its
+  windows) adds its tabs to the open window you click, instead of opening new
+  windows.
+
+### Save and restore
+
+- **Save** all open browser windows with **Save session**, `Ctrl+S`, a
+  middle-click on the bar icon, or `omarchy-shell fedoraman.browser-sessions save`.
+- **Saved sessions** live in a drawer (**Sessions** or `Ctrl+L`): name, age,
+  tab, window and web app counts, browsers and most visited sites.
+- **Restore** a whole session or a single window. Restores above a tab
+  threshold ask first.
 - **Autosave** on a timer, skipped when nothing changed, keeping the newest N.
 - Rename and delete sessions.
+
+### Share and import
+
+- **Share** a session from its share button:
+  - **LocalSend** opens the LocalSend app with the session file and a page of
+    links selected; pick a nearby device there.
+  - **Gmail** opens a new message listing the links.
+  - **USB** copies both files to a "Browser Sessions" folder on the drive
+    (mounting it if needed). One button appears per plugged-in drive.
+  - **Copy links** puts the list of links on the clipboard.
+- **Import** a session someone shared: **Import a shared session…** in the
+  Sessions drawer lists `*.browser-session.json` files in Downloads (where
+  LocalSend saves) and on USB drives. Imported sessions get a "shared" badge.
+  A session from a computer with other browsers opens in one you have.
+
+The session file (`.browser-session.json`) imports into Browser Sessions on
+another computer; the page of links (`.html`) opens in any browser, including
+on a phone.
+
+## Keyboard
+
+| Key              | Action                                     |
+| ---------------- | ------------------------------------------ |
+| Type             | Search tabs in all windows                 |
+| Up / Down, Enter | Choose a search result, go to that tab     |
+| `Ctrl+Shift+D`   | Duplicates                                 |
+| `Ctrl+L`         | Saved sessions drawer                      |
+| `Ctrl+S`         | Save a session                             |
+| `Ctrl+R`         | Refresh                                    |
+| Esc              | Cancel, clear the search, close the drawer, then close the window |
+
+## Settings
+
+In the bar widget's settings (or the Sessions drawer for autosave):
+
+| Setting                        | Default |
+| ------------------------------ | ------- |
+| Autosave sessions              | off     |
+| Autosave every (minutes)       | 30      |
+| Autosaves to keep              | 10      |
+| Confirm restores above (tabs)  | 30      |
 
 ## How it works
 
@@ -57,52 +107,61 @@ Browsers have no tab API for the desktop, so `bin/browser-sessions` (Python,
 standard library only) reads the session files browsers write for crash
 recovery:
 
-| Browser          | File                                               |
-| ---------------- | -------------------------------------------------- |
-| Firefox family   | `<profile>/sessionstore-backups/recovery.jsonlz4`  |
-| Chromium family  | `<profile>/Sessions/Session_*`                     |
-| Chromium web apps | `<profile>/Sessions/Apps_*`                       |
+| Browser           | File                                               |
+| ----------------- | -------------------------------------------------- |
+| Firefox family    | `<profile>/sessionstore-backups/recovery.jsonlz4`  |
+| Chromium family   | `<profile>/Sessions/Session_*`                     |
+| Chromium web apps | `<profile>/Sessions/Apps_*`                        |
 
-Only profiles whose browser is currently running are read. These files are
-written a few seconds behind the browser, so tab counts can briefly lag.
-A window whose tabs cannot be matched yet shows `? tabs`.
+Only profiles whose browser is running are read. These files are written a few
+seconds behind the browser, so tab counts and addresses can briefly lag; a
+window whose tabs cannot be matched yet shows `?` tabs.
 
-Sessions are stored as JSON in `~/.local/share/omarchy-browser-sessions/`
-(directory `0700`, files `0600`, since URLs can contain tokens), along with
-`closed.json` and `thumbs/` (window pictures, kept only for open and closed
-windows shown in the grid). Pictures are taken while the Browser Sessions
-window is open.
+Switching to, closing and moving tabs use the browser's own keyboard
+shortcuts (sent with `wtype`) and command-line URL opening, since browsers
+offer no other way in. Every switch is checked against the window title.
+
+Everything is stored in `~/.local/share/omarchy-browser-sessions/` (directory
+`0700`, files `0600`, since URLs can contain sign-in tokens):
+
+| Path           | Contents                                                     |
+| -------------- | ------------------------------------------------------------ |
+| `*.json`       | Saved sessions                                               |
+| `closed.json`  | Closed windows shown grayed in the grid                      |
+| `thumbs/`      | Window pictures, kept only for windows shown in the grid     |
+| `exports/`     | Files made for sharing, deleted after a day                  |
+
+Pictures are taken while the Browser Sessions window is open.
 
 ## Limitations
 
-- Switching to a tab uses the browser's own shortcuts (`Ctrl+1`/`Ctrl+9`, or
-  `Alt+1`/`Alt+9` in Firefox, then `Ctrl+PageDown`/`Ctrl+PageUp`), since
-  browsers offer no API for it. It needs `wtype`. If you moved or opened tabs in
-  the last few seconds, before the browser saved them, it can land on a
-  neighbouring tab; you get a notification when the result does not match.
-  Tabs inside collapsed tab groups may be skipped by the browser.
-- Closing duplicates and moving tabs also work through browser shortcuts and
-  reopen tabs by URL: moved tabs lose their page history, and the keyboard
-  should be left alone while tabs close.
-- The Gmail message lists the links (long sessions are cut short); attach the
-  session file by hand if the recipient wants to import it. Shared files are
-  kept in `exports/` for a day and include every tab's full address, which can
-  contain sign-in tokens.
-- Restore opens new windows with the saved URLs. Page history, form data,
-  scroll position, tab groups and pinned state are not restored.
-- Web apps reopen at the URL they were launched with (their home page), not the
-  page they were on, so they keep the same app identity for Omarchy launchers
-  and keybindings.
+- Tab switching uses `Ctrl+1`/`Ctrl+9` (`Alt+1`/`Alt+9` in Firefox) and then
+  `Ctrl+PageDown`/`Ctrl+PageUp`. If tabs moved in the last few seconds, before
+  the browser saved them, it can land on a neighbouring tab; you get a
+  notification when the result does not match, and closing duplicates stops
+  instead of closing the wrong tab. Tabs inside collapsed tab groups may be
+  skipped by the browser. Leave the keyboard alone while tabs close.
+- Moved and restored tabs reopen by URL: page history, form data, scroll
+  position, tab groups and pinned state are not carried over.
+- Web apps reopen at the URL they were launched with (their home page), so
+  they keep the same app identity for Omarchy launchers and keybindings.
 - Internal pages (`about:`, `chrome://newtab`, extension pages) are skipped.
 - Private and incognito windows are never written to disk by browsers, so they
-  are never saved.
-- Previews show the page currently visible in each window, not every tab.
+  are never seen or saved.
+- The Gmail message lists the links (long sessions are cut short); attach the
+  session file by hand if the recipient wants to import it.
+- Shared files include every tab's full address, which can contain sign-in
+  tokens; share sessions only with people you trust.
+- Previews show the page on screen in each window, not every tab.
 
 ## Requirements
 
 - Omarchy with its Quickshell-based shell
 - `python3` (standard library only)
-- `wtype`, for switching to a tab from search
+- `wtype`, to switch to and close tabs
+- Optional, for sharing: LocalSend (`localsend`, or `localsend-cli`),
+  `udisksctl` for USB drives, `wl-copy` for copying links. Gmail opens through
+  Omarchy's web app launcher.
 
 ## Install
 
@@ -117,11 +176,15 @@ Then add `fedoraman.browser-sessions` to your bar.
 ## IPC
 
 ```sh
-omarchy-shell fedoraman.browser-sessions toggle
-omarchy-shell fedoraman.browser-sessions save
-omarchy-shell fedoraman.browser-sessions reopenClosed
-omarchy-shell fedoraman.browser-sessions summary
+omarchy-shell fedoraman.browser-sessions toggle        # open or close the window
+omarchy-shell fedoraman.browser-sessions save          # save a session now
+omarchy-shell fedoraman.browser-sessions reopenClosed  # reopen the last closed window
+omarchy-shell fedoraman.browser-sessions summary       # windows, tabs, sessions as JSON
 ```
+
+`bin/browser-sessions --help` lists the helper's commands (`live`, `save`,
+`restore`, `close-tabs`, `move-tabs`, `share`, `import`, ...), all printing
+JSON.
 
 ## License
 
