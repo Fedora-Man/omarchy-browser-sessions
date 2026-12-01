@@ -172,18 +172,14 @@ Pictures are taken while the Browser Sessions window is open.
 omarchy plugin add https://github.com/Fedora-Man/omarchy-browser-sessions.git --enable
 ```
 
-This clones the plugin into `~/.config/omarchy/plugins/` and asks where on the
-bar to put it. Or install it by hand:
+This installs the plugin into `~/.config/omarchy/plugins/` and asks where on
+the bar to put it.
+
+To update:
 
 ```sh
-git clone https://github.com/Fedora-Man/omarchy-browser-sessions.git ~/.config/omarchy/plugins/fedoraman.browser-sessions
-omarchy-restart-shell
+omarchy plugin update fedoraman.browser-sessions
 ```
-
-and add `fedoraman.browser-sessions` to your bar.
-
-To update, run `git pull` in the plugin folder (`omarchy plugin update` also
-works for plugins installed with `omarchy plugin add`).
 
 ## Remove
 
