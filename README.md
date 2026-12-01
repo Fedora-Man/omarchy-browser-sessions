@@ -169,12 +169,36 @@ Pictures are taken while the Browser Sessions window is open.
 ## Install
 
 ```sh
-git clone https://github.com/Fedora-Man/omarchy-browser-sessions.git ~/Projects/omarchy-browser-sessions
-ln -s ~/Projects/omarchy-browser-sessions ~/.config/omarchy/plugins/fedoraman.browser-sessions
+omarchy plugin add https://github.com/Fedora-Man/omarchy-browser-sessions.git --enable
+```
+
+This clones the plugin into `~/.config/omarchy/plugins/` and asks where on the
+bar to put it. Or install it by hand:
+
+```sh
+git clone https://github.com/Fedora-Man/omarchy-browser-sessions.git ~/.config/omarchy/plugins/fedoraman.browser-sessions
 omarchy-restart-shell
 ```
 
-Then add `fedoraman.browser-sessions` to your bar.
+and add `fedoraman.browser-sessions` to your bar.
+
+To update, run `git pull` in the plugin folder (`omarchy plugin update` also
+works for plugins installed with `omarchy plugin add`).
+
+## Remove
+
+```sh
+omarchy plugin remove fedoraman.browser-sessions
+```
+
+This unloads the plugin and deletes its folder (or only the link, if you
+linked a clone). Your saved sessions and window pictures stay in
+`~/.local/share/omarchy-browser-sessions/`; delete that folder too to remove
+everything:
+
+```sh
+rm -rf ~/.local/share/omarchy-browser-sessions
+```
 
 ## IPC
 
