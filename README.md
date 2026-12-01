@@ -69,6 +69,12 @@ window is open.
   are never saved.
 - Previews show the page currently visible in each window, not every tab.
 
+## Requirements
+
+- Omarchy with its Quickshell-based shell
+- `python3` (standard library only)
+- `wtype`, for switching to a tab from search
+
 ## Install
 
 ```sh
