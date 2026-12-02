@@ -20,9 +20,14 @@ their own group, saved with sessions, and restored as web apps.
   "Workspace 6 · monitor 2"). The window that was last active is marked.
 - **Hover** a preview to see it larger, with its full address. The larger
   preview stays open while the pointer is on it and ignores the cards beneath
-  it; click it to go to the window, or use its **Go to window** and **Move
-  tabs…** buttons (**Restore** for a closed window).
+  it; click it to go to the window, or use its **Go to window**, **Move
+  tabs…** and **Remove** buttons (**Restore** for a closed window).
 - **Click** a window to focus it.
+- **Remove** a window with the × button on its card (or in the larger
+  preview). It asks first; once confirmed, the window is saved as its own
+  session ("Removed “…”") and then closed, so it can be restored from the
+  Sessions drawer.
+- Windows with no pages left are not shown.
 - **Closed windows** stay in the grid, grayed, with their last picture, as long
   as a saved session holds them. Click one to reopen it from that session, or
   hover for a button to dismiss it.
@@ -45,9 +50,10 @@ their own group, saved with sessions, and restored as web apps.
 ### Rearrange windows
 
 - **Move tabs**: click the arrow button on a window's card (or right-click the
-  card), then click the target window. The tabs reopen there, and the original window closes once
-  the browser has recorded them. A snapshot is saved first, so the original
-  can be restored.
+  card), then click the target window. The tabs reopen there, and the original
+  window closes once the browser has recorded them, leaving no grayed card
+  behind. A snapshot is saved first, so the original can be restored from the
+  Sessions drawer.
 - **Open in a window**: the arrow button on a saved session (or on one of its
   windows) adds its tabs to the open window you click, instead of opening new
   windows.

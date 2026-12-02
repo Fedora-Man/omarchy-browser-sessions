@@ -654,10 +654,16 @@ def list_sessions():
     return out
 
 
-def save(name=None, auto=False, keep=10):
+def save(name=None, auto=False, keep=10, only=None):
+    """Save every open browser window, or only the one at Hyprland address only."""
     state = live()
     browsers = []
     for b in state["browsers"]:
+        wins = b["windows"]
+        if only:
+            wins = [w for w in wins if w.get("address") and norm_addr(w["address"]) == norm_addr(only)]
+            if not wins:
+                continue
         browsers.append({
             "key": b["key"], "name": b["name"], "family": b["family"],
             "profile": b["profile"], "profileLabel": b["profileLabel"],
@@ -665,7 +671,7 @@ def save(name=None, auto=False, keep=10):
                               "workspace": w.get("workspace", ""),
                               "address": w.get("address", "")},
                              **({"webApp": True, "appName": w.get("appName", "")} if w.get("webApp") else {}))
-                        for w in b["windows"]],
+                        for w in wins],
         })
     if not any(b["windows"] for b in browsers):
         return {"saved": False, "reason": "No open browser windows to save"}
@@ -758,6 +764,19 @@ def close_window(address):
     addr = "0x" + norm_addr(address)
     subprocess.run(["hyprctl", "dispatch", f'hl.dsp.window.close({{ window = "address:{addr}" }})'],
                    capture_output=True, timeout=3)
+
+
+def remove_window(address):
+    """Save one window as its own session, then close it."""
+    found = find_window(live(), address)
+    if not found:
+        return {"ok": False, "reason": "The window's tabs are not known yet; try again in a few seconds"}
+    b, w = found
+    saved = save(name="Removed “" + w["title"][:60] + "”", only=address)
+    if not saved.get("saved"):
+        return {"ok": False, "reason": saved.get("reason") or "Could not save the window"}
+    close_window(address)
+    return {"ok": True, "saved": saved["id"], "name": saved["name"], "tabs": len(w["tabs"])}
 
 
 def switch_tab(tabs, index, family):
@@ -1416,6 +1435,8 @@ def main():
     p.add_argument("--into")
     p = sub.add_parser("close-tabs")
     p.add_argument("items")
+    p = sub.add_parser("remove-window")
+    p.add_argument("address")
     p = sub.add_parser("move-tabs")
     p.add_argument("src")
     p.add_argument("dst")
@@ -1453,6 +1474,8 @@ def main():
         out = restore(a.id, a.window, a.browser, a.dry_run, a.into)
     elif a.cmd == "close-tabs":
         out = close_tabs(json.loads(a.items))
+    elif a.cmd == "remove-window":
+        out = remove_window(a.address)
     elif a.cmd == "move-tabs":
         out = move_tabs(a.src, a.dst, a.keep)
     elif a.cmd == "share":

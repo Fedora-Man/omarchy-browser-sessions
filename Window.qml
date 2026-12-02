@@ -201,6 +201,14 @@ Item {
   }
 
   // ----- choosing a target window -----
+  // Ask, then save the window as its own session and close it.
+  function removeWindow(win) {
+    root.confirmOrRun("remove:" + win.address, true, function() {
+      root.hidePreview()
+      root.svc.removeWindow(win.address)
+    })
+  }
+
   function startMove(win) {
     hidePreview()
     searchField.text = ""
@@ -340,6 +348,7 @@ Item {
     function importSession(path) {}
     function restoreInto(id, w, a) {}
     function moveTabs(s, d) {}
+    function removeWindow(a) {}
     function closeTabs(items) {}
     function gotoTab(a, u, t) {}
   }
@@ -396,6 +405,8 @@ Item {
     var byKey = ({})
     for (var i = 0; i < list.length; i++) {
       var w = list[i]
+      // A window with no pages left (all its tabs moved away) is not shown.
+      if (w.tabCount === 0) continue
       var g = byKey[w.key]
       if (!g) {
         g = { key: w.key, name: w.browserName, glyph: w.glyph, webApp: w.webApp, windows: [], closed: [], tabs: -1 }
@@ -407,6 +418,7 @@ Item {
     var closed = svc.closedWindows
     for (var c = 0; c < closed.length; c++) {
       var cw = closed[c]
+      if (!(cw.tabCount > 0)) continue
       var cg = byKey[cw.key]
       if (!cg) {
         cg = { key: cw.key, name: cw.browserName, glyph: cw.glyph, webApp: cw.webApp, windows: [], closed: [], tabs: -1 }
@@ -1342,6 +1354,16 @@ Item {
         visible: root.pick === null
 
         Button {
+          readonly property bool confirming: root.pendingConfirm === "remove:" + (hp.info.address || "")
+          visible: !root.previewClosed && hp.info.tabCount > 0
+          text: confirming ? "Save and close?" : "Remove"
+          iconText: "󰅖"
+          foreground: root.foreground
+          active: confirming
+          tooltipText: "Save this window as a session, then close it"
+          onClicked: root.removeWindow(hp.info)
+        }
+        Button {
           visible: hp.canMove
           text: "Move tabs\u2026"
           iconText: "󰁔"
@@ -1649,7 +1671,7 @@ Item {
     Column {
       id: info
       anchors.left: thumb.left
-      anchors.right: moveButton.visible ? moveButton.left : thumb.right
+      anchors.right: cardActions.visible ? cardActions.left : thumb.right
       anchors.top: thumb.bottom
       anchors.topMargin: Style.space(9)
       anchors.leftMargin: Style.space(4)
@@ -1698,16 +1720,34 @@ Item {
       }
     }
 
-    // Move this window's tabs into another window (also: right-click the card).
-    Button {
-      id: moveButton
+    Row {
+      id: cardActions
       anchors.right: thumb.right
       anchors.verticalCenter: info.verticalCenter
-      visible: wcard.canMove && root.pick === null
-      iconText: "󰁔"
-      tooltipText: "Move tabs to another window (or right-click the card)"
-      foreground: root.foreground
-      onClicked: root.startMove(wcard.win)
+      spacing: Style.space(2)
+      visible: root.pick === null && (moveButton.visible || removeButton.visible)
+
+      // Move this window's tabs into another window (also: right-click the card).
+      Button {
+        id: moveButton
+        visible: wcard.canMove
+        iconText: "󰁔"
+        tooltipText: "Move tabs to another window (or right-click the card)"
+        foreground: root.foreground
+        onClicked: root.startMove(wcard.win)
+      }
+      // Save this window as a session, then close it.
+      Button {
+        id: removeButton
+        readonly property bool confirming: root.pendingConfirm === "remove:" + wcard.win.address
+        visible: wcard.win.tabCount > 0
+        iconText: "󰅖"
+        text: confirming ? "Save and close?" : ""
+        active: confirming
+        tooltipText: "Remove: save this window as a session, then close it"
+        foreground: root.foreground
+        onClicked: root.removeWindow(wcard.win)
+      }
     }
   }
 

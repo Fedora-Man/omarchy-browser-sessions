@@ -117,6 +117,15 @@ Item {
   property var closedWindows: []
   property bool _closedLoaded: false
   property var _prevOpen: ({})
+  // Windows being removed or moved on purpose: no grayed card when they close.
+  property var _noClosedCard: ({})
+
+  function skipClosedCard(address, skip) {
+    var m = Object.assign({}, _noClosedCard)
+    if (skip) m[Model.normAddress(address)] = true
+    else delete m[Model.normAddress(address)]
+    _noClosedCard = m
+  }
   // Bumped whenever a window picture is written, so Image sources reload.
   property int thumbVersion: 0
 
@@ -165,9 +174,13 @@ Item {
     var list = closedWindows.slice()
     var added = false
     for (var g = 0; g < gone.length; g++) {
-      var snap = findSnapshot(gone[g])
-      if (!snap) continue
       var addr = Model.normAddress(gone[g].address)
+      if (_noClosedCard[addr]) {
+        skipClosedCard(addr, false)
+        continue
+      }
+      var snap = findSnapshot(gone[g])
+      if (!snap || !(snap.window.tabCount > 0)) continue
       list = list.filter(function(c) { return Model.normAddress(c.address) !== addr })
       list.unshift({
         address: gone[g].address, key: gone[g].key, browserName: gone[g].browserName,
@@ -293,7 +306,16 @@ Item {
 
   // Move every tab of one window into another, then close the first.
   function moveTabs(srcAddress, dstAddress) {
+    // Its tabs live on in the target window, so it leaves no grayed card.
+    skipClosedCard(srcAddress, true)
     runAction("move", ["move-tabs", String(srcAddress), String(dstAddress), "--keep", String(autosaveKeep)])
+  }
+
+  // Save one window as its own session, then close it (no grayed card: it
+  // reopens from the saved sessions).
+  function removeWindow(address) {
+    skipClosedCard(address, true)
+    runAction("remove", ["remove-window", String(address)])
   }
 
   // Close tabs: [{address, url, index}] (duplicates).
@@ -338,6 +360,7 @@ Item {
   // ----- action queue -----
   property var _queue: []
   property string _currentAction: ""
+  property var _lastArgs: []
 
   function runAction(kind, args) {
     var q = _queue.slice()
@@ -351,6 +374,7 @@ Item {
     var next = _queue[0]
     _queue = _queue.slice(1)
     _currentAction = next.kind
+    _lastArgs = next.args
     if (next.kind !== "autosave") busyAction = next.kind
     actionProcess.command = ["python3", helper].concat(next.args)
     actionProcess.running = true
@@ -373,9 +397,11 @@ Item {
     try { data = JSON.parse(out) } catch (e) { data = null }
     var errText = String(err || "").trim().split("\n").pop()
     if (exitCode !== 0 || !data) {
+      if (kind === "move" || kind === "remove") skipClosedCard(_lastArgs[1], false)
       if (kind === "goto") notify("Could not switch tab", errText)
       else if (kind === "closeTabs") notify("Could not close tabs", errText)
       else if (kind === "move") notify("Could not move tabs", errText)
+      else if (kind === "remove") notify("Could not remove the window", errText)
       else if (kind === "restoreInto") notify("Could not open tabs", errText)
       else if (kind !== "autosave") setMessage(String(err || "").trim().split("\n").pop() || (kind + " failed"), true)
       else console.warn("[browser-sessions] autosave failed: " + err)
@@ -398,8 +424,17 @@ Item {
     } else if (kind === "move") {
       if (!data.ok) notify("Could not move tabs", data.reason)
       else notify(Model.plural(data.moved, "tab") + " moved",
-                  data.closedSource ? "The original window was closed. It can be reopened from the grayed card or the saved sessions."
+                  data.closedSource ? "The original window was closed. A snapshot from before the move is in the saved sessions."
                                     : "The original window was left open because the browser has not confirmed the new tabs yet.")
+      if (!data.ok || !data.closedSource) skipClosedCard(_lastArgs[1], false)
+      laterRefresh.restart()
+    } else if (kind === "remove") {
+      if (!data.ok) {
+        skipClosedCard(_lastArgs[1], false)
+        notify("Could not remove the window", data.reason)
+      } else {
+        setMessage("Window removed · saved as “" + data.name + "”", false)
+      }
       laterRefresh.restart()
     } else if (kind === "restoreInto") {
       if (data.errors && data.errors.length) notify("Could not open tabs", data.errors.join("; "))
