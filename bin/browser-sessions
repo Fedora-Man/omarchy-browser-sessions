@@ -122,7 +122,21 @@ def process_start_epoch(pid):
 # Firefox: mozLz4 (LZ4 block with an 8-byte magic + 4-byte size header)
 # --------------------------------------------------------------------------
 
-def lz4_block_decompress(src, size_hint=0):
+# Browser-managed session files are read whole; these bound the memory a
+# large or damaged one can take. Real ones are a few MiB.
+SESSION_FILE_MAX_BYTES = 64 * 1024 * 1024
+FIREFOX_JSON_MAX_BYTES = 256 * 1024 * 1024
+
+
+def read_capped(path, limit=SESSION_FILE_MAX_BYTES):
+    with open(path, "rb") as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"session file is larger than {limit // (1024 * 1024)} MiB")
+    return data
+
+
+def lz4_block_decompress(src, max_out=FIREFOX_JSON_MAX_BYTES):
     dst = bytearray()
     i, n = 0, len(src)
     while i < n:
@@ -136,6 +150,8 @@ def lz4_block_decompress(src, size_hint=0):
                 lit += b
                 if b != 255:
                     break
+        if len(dst) + lit > max_out:
+            raise ValueError("session data is too large")
         dst += src[i:i + lit]
         i += lit
         if i >= n:
@@ -151,6 +167,8 @@ def lz4_block_decompress(src, size_hint=0):
                 if b != 255:
                     break
         mlen += 4
+        if len(dst) + mlen > max_out:
+            raise ValueError("session data is too large")
         start = len(dst) - offset
         if start < 0 or offset == 0:
             raise ValueError("corrupt lz4 block")
@@ -165,12 +183,13 @@ def lz4_block_decompress(src, size_hint=0):
 
 
 def read_mozlz4(path):
-    with open(path, "rb") as f:
-        data = f.read()
-    if data[:8] != b"mozLz40\0":
+    data = read_capped(path)
+    if data[:8] != b"mozLz40\0" or len(data) < 12:
         raise ValueError("not a mozLz4 file")
     size = struct.unpack("<I", data[8:12])[0]
-    return json.loads(lz4_block_decompress(data[12:], size))
+    if size > FIREFOX_JSON_MAX_BYTES:
+        raise ValueError("session data is too large")
+    return json.loads(lz4_block_decompress(data[12:], max_out=size))
 
 
 def firefox_profiles(roots):
@@ -308,8 +327,7 @@ class Pickle:
 
 def parse_snss(path, apps=False):
     """Windows from an SNSS file: normal windows, or app windows if apps=True."""
-    with open(path, "rb") as f:
-        data = f.read()
+    data = read_capped(path)
     if data[:4] != b"SNSS":
         raise ValueError("not an SNSS file")
     version = struct.unpack_from("<i", data, 4)[0]
@@ -1164,6 +1182,29 @@ def session_html(doc):
     return "\n".join(parts) + "\n"
 
 
+def session_titles(doc, limit=None):
+    """Page titles and sites only, no full addresses (they can hold sign-in
+    tokens): safe for a compose link."""
+    lines = [f"{doc['name']} (saved {doc.get('savedAt', '')[:16].replace('T', ' ')})", ""]
+    total = sum(len(w["tabs"]) for b in doc["browsers"] for w in b["windows"])
+    shown, n = 0, 0
+    for b in doc["browsers"]:
+        for w in b["windows"]:
+            n += 1
+            lines.append(("Web app" if w.get("webApp") else f"Window {n}") + f" · {b['name']} · {len(w['tabs'])} tabs")
+            for t in w["tabs"]:
+                site = domain(t["url"])
+                title = t["title"] if t["title"] != t["url"] else (site or "page")
+                entry = f"- {title}" + (f" ({site})" if site and site not in title else "")
+                if limit and len("\n".join(lines + [entry])) > limit:
+                    lines += ["", f"… and {total - shown} more tabs"]
+                    return "\n".join(lines)
+                lines.append(entry)
+                shown += 1
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def session_text(doc, limit=None):
     lines = [f"{doc['name']} (saved {doc.get('savedAt', '')[:16].replace('T', ' ')})", ""]
     n = 0
@@ -1272,12 +1313,23 @@ def share(sid, via, device=None):
         detached([launcher, cmd] if launcher else ["xdg-terminal-exec", "-e", "bash", "-c", cmd])
         return {"via": via, "files": paths}
     if via == "gmail":
+        # Full addresses can hold sign-in tokens: they stay out of the compose
+        # link (and so out of process arguments and Gmail's servers until the
+        # user attaches the files). The message lists titles and sites; the
+        # files with the links are shown in the file manager to attach.
         subject = f"Browser session: {doc['name']}"
+        note = ("\n\nThe links are in the attached files: "
+                + os.path.basename(paths["html"]) + " opens in any browser, and "
+                + os.path.basename(paths["json"]) + " imports into Browser Sessions for Omarchy.\n")
         # Gmail rejects very long compose links; long sessions are cut short.
         url = ("https://mail.google.com/mail/?view=cm&fs=1&su=" + quote(subject)
-               + "&body=" + quote(session_text(doc, limit=5000)))
+               + "&body=" + quote(session_titles(doc, limit=4000) + note))
         launcher = shutil.which("omarchy-launch-webapp")
         detached([launcher, url] if launcher else ["xdg-open", url])
+        if shutil.which("nautilus"):
+            detached(["nautilus", "--select", paths["html"]])
+        else:
+            detached(["xdg-open", os.path.dirname(paths["html"])])
         return {"via": via, "files": paths}
     if via == "clipboard":
         subprocess.run(["wl-copy"], input=session_text(doc), text=True, timeout=5, check=True)

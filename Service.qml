@@ -492,7 +492,7 @@ Item {
       else notify(Model.plural(data.tabsOpened, "tab") + " opened", data.tabsSkipped > 0 ? data.tabsSkipped + " internal pages skipped" : "")
     } else if (kind === "share") {
       if (data.via === "localsend") setMessage("LocalSend is open with the session: choose a nearby device", false)
-      else if (data.via === "gmail") setMessage("Gmail is open with the session's links", false)
+      else if (data.via === "gmail") setMessage("Gmail is open: attach the session files from the folder shown", false)
       else if (data.via === "clipboard") setMessage("Links copied to the clipboard", false)
       else if (data.via === "usb") setMessage("Copied to " + data.label + " in “Browser Sessions”", false)
     } else if (kind === "import") {

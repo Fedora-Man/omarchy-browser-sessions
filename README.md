@@ -76,7 +76,9 @@ their own group, saved with sessions, and restored as web apps.
 - **Share** a session from its share button:
   - **LocalSend** opens the LocalSend app with the session file and a page of
     links selected; pick a nearby device there.
-  - **Gmail** opens a new message listing the links.
+  - **Gmail** opens a new message listing the pages' titles and sites, and
+    shows the session files in the file manager to attach. Full addresses are
+    never put in the message link, since they can contain sign-in tokens.
   - **USB** copies both files to a "Browser Sessions" folder on the drive
     (mounting it if needed). One button appears per plugged-in drive.
   - **Copy links** puts the list of links on the clipboard.
@@ -159,8 +161,8 @@ Pictures are taken while the Browser Sessions window is open.
 - Internal pages (`about:`, `chrome://newtab`, extension pages) are skipped.
 - Private and incognito windows are never written to disk by browsers, so they
   are never seen or saved.
-- The Gmail message lists the links (long sessions are cut short); attach the
-  session file by hand if the recipient wants to import it.
+- The Gmail message lists titles and sites only (long sessions are cut
+  short); the links are in the files you attach.
 - Shared files include every tab's full address, which can contain sign-in
   tokens; share sessions only with people you trust.
 - Previews show the page on screen in each window, not every tab.

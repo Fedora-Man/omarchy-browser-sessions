@@ -2244,7 +2244,7 @@ Item {
             iconText: "󰊫"
             foreground: root.foreground
             bordered: true
-            tooltipText: "New Gmail message with the session's links"
+            tooltipText: "New Gmail message listing the pages; attach the files with the links"
             onClicked: root.svc.shareSession(srow.sid, "gmail", "")
           }
           Repeater {
