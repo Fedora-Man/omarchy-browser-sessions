@@ -263,8 +263,8 @@ def read_firefox(key, name, roots):
             continue
         try:
             windows = firefox_windows(read_mozlz4(path))
-        except (OSError, ValueError) as e:
-            results.append({"key": key, "error": f"{prof['name']}: {e}"})
+        except Exception as e:  # damaged or truncated file: report it for this profile
+            results.append({"key": key, "error": f"{prof['name']}: unreadable session file ({e.__class__.__name__})"})
             continue
         results.append({
             "key": key, "name": name, "family": "firefox",
@@ -486,8 +486,8 @@ def read_chromium(key, name, config_dir):
             try:
                 windows += parse_snss(path, apps=apps)
                 updated = max(updated, os.path.getmtime(path))
-            except (OSError, ValueError) as e:
-                results.append({"key": key, "error": f"{profile_dir} {prefix}: {e}"})
+            except Exception as e:  # damaged or truncated file: report it for this profile
+                results.append({"key": key, "error": f"{profile_dir} {prefix}: unreadable session file ({e.__class__.__name__})"})
         if not windows:
             continue
         results.append({
@@ -1116,7 +1116,11 @@ def portable_browsers(browsers):
             win = {"tabs": tabs, "selected": max(0, min(sel, len(tabs) - 1))}
             if w.get("webApp"):
                 win["webApp"] = True
-                win["appName"] = str(w.get("appName") or "")[:300]
+                app = str(w.get("appName") or "")[:300]
+                # Keep the app name only if it names the tab's own site.
+                if web_app_launch_url(app, tabs[0]["url"], strict=True) == tabs[0]["url"]:
+                    app = ""
+                win["appName"] = app
             windows.append(win)
         if windows:
             key = str(b.get("key") or "chromium")
@@ -1452,15 +1456,21 @@ def openable(url, family):
     return False
 
 
-def web_app_launch_url(app_name, current_url):
+def web_app_launch_url(app_name, current_url, strict=False):
     """The URL a web app was launched with, so it reopens as the same app
     (same window class, so Omarchy launchers and keybindings still match).
     Chromium's app name is "<host>_<path>", e.g. "teams.microsoft.com_/".
-    Falls back to the page the app was on."""
+    Falls back to the page the app was on. With strict (shared sessions),
+    the app name is used only on the same host as that page, so the window
+    opens on the site its tab shows."""
     host, sep, path = app_name.partition("_")
     if not sep or not host or not path.startswith("/"):
         return current_url
-    scheme = urlparse(current_url).scheme if urlparse(current_url).hostname == host else ""
+    page = urlparse(current_url)
+    same_host = page.hostname == host.lower()
+    if strict and not (same_host and page.scheme in ("http", "https")):
+        return current_url
+    scheme = page.scheme if same_host else ""
     return f"{scheme or 'https'}://{host}{path}"
 
 
@@ -1537,7 +1547,7 @@ def restore(sid, window_index=None, browser_override=None, dry_run=False, into=N
             cmd = [exe]
             if key == b["key"] and b.get("profile"):
                 cmd.append(f"--profile-directory={b['profile']}")
-            cmd.append(f"--app={web_app_launch_url(w.get('appName', ''), urls[0])}")
+            cmd.append(f"--app={web_app_launch_url(w.get('appName', ''), urls[0], strict=bool(doc.get('importedFrom')))}")
         elif family == "chromium":
             cmd = [exe]
             # The profile directory only means something in the same browser.
