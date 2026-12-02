@@ -45,6 +45,7 @@ import os
 import re
 import shlex
 import shutil
+import tempfile
 import socket
 import struct
 import subprocess
@@ -587,6 +588,48 @@ def write_session(doc):
     os.replace(tmp, path)
 
 
+def create_session(doc, when, suffix=""):
+    """Write doc as a new session, never replacing one: its id is when's
+    timestamp (+ suffix), moved a second later while that id is taken. The
+    file is written in full first, then linked into place, which fails if
+    the name exists. Sets and returns doc["id"]."""
+    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+    os.chmod(DATA_DIR, 0o700)
+    ts = when.timestamp()
+    for _ in range(600):
+        sid = datetime.fromtimestamp(ts, when.tzinfo).strftime("%Y%m%d-%H%M%S") + suffix
+        doc["id"] = sid
+        path = session_path(sid)
+        fd, tmp = tempfile.mkstemp(dir=DATA_DIR, prefix=".new-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(doc, f, indent=1)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.link(tmp, path)
+                return sid
+            except FileExistsError:
+                pass
+            except OSError:
+                # No hard links on this file system: create exclusively.
+                try:
+                    out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    pass
+                else:
+                    with os.fdopen(out, "w") as f:
+                        json.dump(doc, f, indent=1)
+                    return sid
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        ts += 1
+    raise SystemExit("could not find a free session id")
+
+
 def fingerprint(doc):
     urls = [(b["key"], b.get("profile", ""), t["url"])
             for b in doc["browsers"] for w in b["windows"] for t in w["tabs"]]
@@ -679,7 +722,7 @@ def save(name=None, auto=False, keep=10, only=None):
     now = datetime.now(timezone.utc).astimezone()
     doc = {
         "version": SCHEMA_VERSION,
-        "id": now.strftime("%Y%m%d-%H%M%S") + ("-auto" if auto else ""),
+        "id": "",
         "name": name or (("Autosave " if auto else "") + now.strftime("%a %d %b %H:%M")),
         "savedAt": now.isoformat(timespec="seconds"),
         "auto": auto,
@@ -696,7 +739,7 @@ def save(name=None, auto=False, keep=10, only=None):
                     return {"saved": False, "reason": "Unchanged since last save"}
             except (OSError, ValueError):
                 pass
-    write_session(doc)
+    create_session(doc, now, "-auto" if auto else "")
     if auto:
         autos = [s for s in list_sessions() if s["auto"]]
         for s in autos[max(1, keep):]:
@@ -775,6 +818,17 @@ def remove_window(address):
     saved = save(name="Removed “" + w["title"][:60] + "”", only=address)
     if not saved.get("saved"):
         return {"ok": False, "reason": saved.get("reason") or "Could not save the window"}
+    # Close only once the snapshot is on disk under its own id, holding this
+    # window's tabs.
+    try:
+        doc = load_session(saved["id"])
+        kept = [x for bb in doc["browsers"] for x in bb["windows"]
+                if x.get("address") and norm_addr(x["address"]) == norm_addr(address)]
+        ok = len(kept) == 1 and [t["url"] for t in kept[0]["tabs"]] == [t["url"] for t in w["tabs"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        ok = False
+    if not ok:
+        return {"ok": False, "reason": "The window could not be saved, so it was left open"}
     close_window(address)
     return {"ok": True, "saved": saved["id"], "name": saved["name"], "tabs": len(w["tabs"])}
 
@@ -1324,13 +1378,8 @@ def import_session(path):
     except (OSError, ValueError) as e:
         raise SystemExit(f"Cannot import {os.path.basename(path)}: {e}")
     now = datetime.now(timezone.utc).astimezone()
-    while True:
-        sid = now.strftime("%Y%m%d-%H%M%S")
-        if not os.path.exists(session_path(sid)):
-            break
-        now = now.fromtimestamp(now.timestamp() + 1, now.tzinfo)
     doc = {
-        "version": SCHEMA_VERSION, "id": sid,
+        "version": SCHEMA_VERSION, "id": "",
         "name": str(src.get("name") or "Imported session")[:120],
         "savedAt": str(src.get("savedAt") or now.isoformat(timespec="seconds")),
         "importedAt": now.isoformat(timespec="seconds"),
@@ -1338,7 +1387,7 @@ def import_session(path):
         "auto": False, "browsers": browsers,
     }
     doc["fingerprint"] = fingerprint(doc)
-    write_session(doc)
+    sid = create_session(doc, now)
     return {"imported": sid, "name": doc["name"]}
 
 
