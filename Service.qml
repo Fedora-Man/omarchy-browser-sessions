@@ -321,7 +321,7 @@ Item {
   // Close tabs: [{address, url, index}] (duplicates).
   function closeTabs(items) {
     if (!items || items.length === 0) return
-    runAction("closeTabs", ["close-tabs", JSON.stringify(items)])
+    runAction("closeTabs", ["close-tabs", JSON.stringify(items), "--progress"])
   }
 
   // ----- sharing -----
@@ -417,9 +417,11 @@ Item {
       if (!data.ok) Quickshell.execDetached(["notify-send", "-a", "Browser Sessions", "-i", "web-browser",
                                              "Could not switch tab", data.reason || "Unknown error"])
     } else if (kind === "closeTabs") {
-      var msg = Model.plural(data.closed, "duplicate tab") + " closed"
-      if (data.problems && data.problems.length) notify(msg, data.problems.join("; "))
-      else notify(msg, "")
+      // The helper's progress notification already shows the result.
+      if (!data.notified) {
+        var msg = Model.plural(data.closed, "duplicate tab") + " closed"
+        notify(msg, data.problems && data.problems.length ? data.problems.join("; ") : "")
+      }
       laterRefresh.restart()
     } else if (kind === "move") {
       if (!data.ok) notify("Could not move tabs", data.reason)

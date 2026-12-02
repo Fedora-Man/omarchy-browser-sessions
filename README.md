@@ -45,7 +45,8 @@ their own group, saved with sessions, and restored as web apps.
 
   Go to any tab, close the extra copies of a page or of all pages (one copy is
   kept: a pinned one, else the one on screen), or close all of a site's tabs.
-  Pinned tabs are never closed.
+  Pinned tabs are never closed. A notification shows the progress
+  ("5 of 12") while tabs close, then the result.
 
 ### Rearrange windows
 

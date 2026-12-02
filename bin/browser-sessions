@@ -833,16 +833,43 @@ def goto_tab(address, url, title=""):
             **({} if ok else {"reason": "Switched tabs, but the window shows a different page; the browser may not have saved recent tab changes yet"})}
 
 
-def close_tabs(items):
+class Progress:
+    """A desktop notification updated in place (notify-send --replace-id)."""
+
+    def __init__(self, title):
+        self.title, self.nid = title, None
+
+    def show(self, body):
+        cmd = ["notify-send", "-a", "Browser Sessions", "-i", "web-browser", "-p"]
+        if self.nid:
+            cmd += ["-r", self.nid]
+        try:
+            out = subprocess.run(cmd + [self.title, body], capture_output=True, text=True, timeout=3).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return
+        if out.isdigit():
+            self.nid = out
+
+    def step(self, done, total, note=""):
+        filled = round(12 * done / total) if total else 12
+        self.show("▰" * filled + "▱" * (12 - filled) + f"  {done} of {total}" + (f"\n{note}" if note else ""))
+
+    def finish(self, title, body):
+        self.title = title
+        self.show(body)
+
+
+def close_tabs(items, progress=False):
     """Close specific tabs: items are {address, url, index}. Each tab is
     switched to and checked against the window title before Ctrl+W, and tabs
     are closed from the highest index down so earlier positions stay valid.
-    Pinned tabs are never closed."""
+    Pinned tabs are never closed. With progress, a notification counts the
+    closed tabs as it goes and then gives the result."""
     state = live()
     by_addr = {}
     for it in items:
         by_addr.setdefault(norm_addr(it.get("address")), []).append(it)
-    closed, problems = 0, []
+    closed, problems, plan = 0, [], []
     for addr, its in by_addr.items():
         found = find_window(state, addr)
         if not found:
@@ -859,8 +886,14 @@ def close_tabs(items):
                 i = next((k for k, t in enumerate(tabs) if t["url"] == it.get("url") and k not in picked), None)
             if i is not None and not tabs[i].get("pinned"):
                 picked.add(i)
-        if not picked:
-            continue
+        if picked:
+            plan.append((addr, b, tabs, picked))
+
+    total = sum(len(p[3]) for p in plan)
+    bar = Progress("Closing duplicate tabs") if progress and total else None
+    if bar:
+        bar.step(0, total, "Leave the keyboard alone until this is done.")
+    for addr, b, tabs, picked in plan:
         if not focus_address(addr):
             problems.append("could not focus a window")
             continue
@@ -875,9 +908,18 @@ def close_tabs(items):
             time.sleep(0.25)
             tabs.pop(i)
             closed += 1
+            if bar:
+                bar.step(closed, total, "Leave the keyboard alone until this is done.")
             if not tabs:
                 break
-    return {"ok": not problems, "closed": closed, "problems": problems}
+    out = {"ok": not problems, "closed": closed, "total": total, "problems": problems}
+    if bar:
+        title = f"{closed} duplicate tab{'s' if closed != 1 else ''} closed"
+        if closed < total:
+            title += f" of {total}"
+        bar.finish(title, "; ".join(problems))
+        out["notified"] = True
+    return out
 
 
 def open_tabs_in(b, address, urls):
@@ -1435,6 +1477,7 @@ def main():
     p.add_argument("--into")
     p = sub.add_parser("close-tabs")
     p.add_argument("items")
+    p.add_argument("--progress", action="store_true", help="show progress in a notification")
     p = sub.add_parser("remove-window")
     p.add_argument("address")
     p = sub.add_parser("move-tabs")
@@ -1473,7 +1516,7 @@ def main():
     elif a.cmd == "restore":
         out = restore(a.id, a.window, a.browser, a.dry_run, a.into)
     elif a.cmd == "close-tabs":
-        out = close_tabs(json.loads(a.items))
+        out = close_tabs(json.loads(a.items), a.progress)
     elif a.cmd == "remove-window":
         out = remove_window(a.address)
     elif a.cmd == "move-tabs":
