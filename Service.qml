@@ -42,6 +42,54 @@ Item {
   property double nowMs: Date.now()
 
   // disk window by normalized Hyprland address
+  // Tabs just closed that the browser's session file may still list:
+  // [{address, urls, remaining, until}]. Hidden until the file catches up.
+  property var _closedPending: []
+
+  function applyClosedPending(browsers) {
+    var now = Date.now()
+    var keep = []
+    for (var p = 0; p < _closedPending.length; p++) {
+      var e = _closedPending[p]
+      if (e.until < now) continue
+      var addr = Model.normAddress(e.address)
+      var stale = false
+      for (var i = 0; i < browsers.length; i++) {
+        var ws = browsers[i].windows || []
+        for (var j = 0; j < ws.length; j++) {
+          var w = ws[j]
+          if (!w.address || Model.normAddress(w.address) !== addr) continue
+          if (w.tabs.length <= e.remaining) continue   // the file has caught up
+          stale = true
+          for (var u = 0; u < e.urls.length; u++) {
+            // Drop the last copy of each closed URL that is not on screen.
+            for (var k = w.tabs.length - 1; k >= 0; k--) {
+              if (w.tabs[k].url !== e.urls[u] || k === w.selected) continue
+              w.tabs.splice(k, 1)
+              if (w.selected > k) w.selected--
+              browsers[i].tabCount = Math.max(0, (browsers[i].tabCount || 0) - (w.webApp ? 0 : 1))
+              break
+            }
+          }
+          w.tabCount = w.tabs.length
+        }
+      }
+      if (stale) keep.push(e)
+    }
+    _closedPending = keep
+    return browsers
+  }
+
+  function noteClosedTabs(windows) {
+    var until = Date.now() + 60000
+    var list = _closedPending.slice()
+    for (var i = 0; i < (windows || []).length; i++)
+      list.push({ address: windows[i].address, urls: windows[i].urls, remaining: windows[i].remaining, until: until })
+    _closedPending = list
+    liveBrowsers = applyClosedPending(JSON.parse(JSON.stringify(liveBrowsers)))
+    if (_closedPending.length) pendingRefresh.restart()
+  }
+
   readonly property var diskByAddress: {
     var map = ({})
     for (var i = 0; i < liveBrowsers.length; i++) {
@@ -417,6 +465,7 @@ Item {
       if (!data.ok) Quickshell.execDetached(["notify-send", "-a", "Browser Sessions", "-i", "web-browser",
                                              "Could not switch tab", data.reason || "Unknown error"])
     } else if (kind === "closeTabs") {
+      noteClosedTabs(data.windows)
       // The helper's progress notification already shows the result.
       if (!data.notified) {
         var msg = Model.plural(data.closed, "duplicate tab") + " closed"
@@ -472,7 +521,7 @@ Item {
       }
       try {
         var data = JSON.parse(stateOut.text)
-        root.liveBrowsers = data.live.browsers || []
+        root.liveBrowsers = root.applyClosedPending(data.live.browsers || [])
         root.helperErrors = data.live.errors || []
         root.sessions = data.sessions || []
         root.loaded = true
@@ -496,6 +545,17 @@ Item {
     id: laterRefresh
     interval: 4000
     onTriggered: root.refresh()
+  }
+
+  // Re-read the session files until they list the closed tabs as gone.
+  Timer {
+    id: pendingRefresh
+    interval: 3000
+    repeat: true
+    onTriggered: {
+      if (root._closedPending.length === 0) stop()
+      else root.refresh()
+    }
   }
 
   Process {

@@ -893,7 +893,9 @@ def close_tabs(items, progress=False):
     bar = Progress("Closing duplicate tabs") if progress and total else None
     if bar:
         bar.step(0, total, "Leave the keyboard alone until this is done.")
+    done = []   # per window: the closed URLs and the tabs left
     for addr, b, tabs, picked in plan:
+        urls = []
         if not focus_address(addr):
             problems.append("could not focus a window")
             continue
@@ -906,13 +908,17 @@ def close_tabs(items, progress=False):
                 break
             wtype("-M", "ctrl", "-k", "w", "-m", "ctrl")
             time.sleep(0.25)
-            tabs.pop(i)
+            urls.append(tabs.pop(i)["url"])
             closed += 1
             if bar:
                 bar.step(closed, total, "Leave the keyboard alone until this is done.")
             if not tabs:
                 break
-    out = {"ok": not problems, "closed": closed, "total": total, "problems": problems}
+        if urls:
+            done.append({"address": "0x" + addr, "urls": urls, "remaining": len(tabs)})
+    # The browser writes its session file a little later; the shell hides
+    # these tabs until it does.
+    out = {"ok": not problems, "closed": closed, "total": total, "problems": problems, "windows": done}
     if bar:
         title = f"{closed} duplicate tab{'s' if closed != 1 else ''} closed"
         if closed < total:
