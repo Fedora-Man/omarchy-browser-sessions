@@ -1459,19 +1459,27 @@ def openable(url, family):
 def web_app_launch_url(app_name, current_url, strict=False):
     """The URL a web app was launched with, so it reopens as the same app
     (same window class, so Omarchy launchers and keybindings still match).
-    Chromium's app name is "<host>_<path>", e.g. "teams.microsoft.com_/".
+    Chromium's app name is "<host[:port]>_<path>", e.g. "teams.microsoft.com_/".
     Falls back to the page the app was on. With strict (shared sessions),
-    the app name is used only on the same host as that page, so the window
-    opens on the site its tab shows."""
+    the app name is used only when it names the page's own origin (scheme,
+    host and port are kept from the page), so the window opens on exactly
+    the service its tab shows."""
     host, sep, path = app_name.partition("_")
     if not sep or not host or not path.startswith("/"):
         return current_url
     page = urlparse(current_url)
-    same_host = page.hostname == host.lower()
-    if strict and not (same_host and page.scheme in ("http", "https")):
+    try:
+        port = page.port
+    except ValueError:
         return current_url
-    scheme = page.scheme if same_host else ""
-    return f"{scheme or 'https'}://{host}{path}"
+    hostport = (page.hostname or "") + (f":{port}" if port else "")
+    if hostport and host.lower() == hostport:
+        return f"{page.scheme}://{hostport}{path}" if page.scheme in ("http", "https") else current_url
+    if strict or (page.hostname or "") == host.lower():
+        # Another origin (strict), or the same host on another port: keep
+        # the page's own address.
+        return current_url
+    return f"https://{host}{path}"
 
 
 def installed_alternative(key):
