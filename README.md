@@ -68,6 +68,8 @@ their own group, saved with sessions, and restored as web apps.
 - **Restore** a whole session or a single window. Restores above a tab
   threshold ask first (each web app counts as a tab). One restore opens at
   most 60 windows and 2000 tabs; shared sessions above that are not imported.
+  Each restored window goes back to the workspace it was saved from, without
+  switching you there (shared sessions open on the current workspace).
 - **Autosave** on a timer, skipped when nothing changed, keeping the newest N.
 - Rename and delete sessions.
 

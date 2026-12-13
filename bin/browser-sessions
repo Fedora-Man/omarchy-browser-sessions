@@ -1501,6 +1501,40 @@ def installed_alternative(key):
     return None
 
 
+def workspace_selector(name):
+    """A saved workspace name as a Hyprland workspace selector, or None when
+    it cannot be one (unknown, or characters that do not belong in a name)."""
+    name = (name or "").strip()
+    if not name or not re.fullmatch(r"[\w.:+\- ]+", name):
+        return None
+    if name.lstrip("-").isdigit() or name.startswith("special:"):
+        return name
+    return "name:" + name
+
+
+def wait_for_new_window(before, classes, timeout=10.0):
+    """The first browser window that was not open before a launch: one of the
+    browser's classes, or a Chromium web app class."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for c in hypr_clients():
+            cls = c.get("class", "")
+            if c.get("address") in before:
+                continue
+            if cls in classes or re.match(r"^[a-z]+-.+-(Default|Profile_\d+)$", cls):
+                return c
+        time.sleep(0.2)
+    return None
+
+
+def move_to_workspace(address, workspace):
+    """Send a window to a workspace without following it there."""
+    addr = "0x" + norm_addr(address)
+    subprocess.run(["hyprctl", "dispatch",
+                    f'hl.dsp.window.move({{ workspace = "{workspace}", follow = false, window = "address:{addr}" }})'],
+                   capture_output=True, timeout=3)
+
+
 def restore_into(windows, address):
     target = find_window(live(), address)
     if not target or target[1].get("webApp"):
@@ -1581,8 +1615,19 @@ def restore(sid, window_index=None, browser_override=None, dry_run=False, into=N
         if dry_run:
             commands.append(cmd)
             continue
+        # Put the window back on the workspace it was saved from. Not for a
+        # shared session: its workspaces are another machine's.
+        workspace = None if doc.get("importedFrom") else workspace_selector(w.get("workspace"))
+        if workspace:
+            before = {c.get("address") for c in hypr_clients()}
         detached(cmd)
-        time.sleep(0.6)  # keep windows opening in order
+        if workspace:
+            # Waiting for each window also keeps them opening in order.
+            new = wait_for_new_window(before, set(info["classes"]))
+            if new:
+                move_to_workspace(new["address"], workspace)
+        else:
+            time.sleep(0.6)  # keep windows opening in order
     out = {"windowsOpened": opened, "tabsSkipped": skipped, "errors": errors}
     if dry_run:
         out["commands"] = commands
